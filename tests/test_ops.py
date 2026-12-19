@@ -5,7 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from conftest import drilled_plate, dumbbell, icosphere, slit_sphere, torus
+import trimesh
+from conftest import boolean, cube, drilled_plate, dumbbell, icosphere, slit_sphere, torus
 
 from meshctl.core.workspace import Workspace
 
@@ -63,13 +64,57 @@ def test_separate_cuts_all_three_necks(cli, stl) -> None:
     cli("init", stl(dumbbell()))
     info = cli("info")[1]
     assert info["components"] == 1 and info["genus"] == 2
-    cli("select", "a", "--sphere", "-5", "0", "0", "1.5")
-    cli("select", "b", "--sphere", "17", "0", "0", "1.5")
-    code, out = cli("separate", "--seed-a", "a", "--seed-b", "b")
+    cli("select", "a", "--box", "-6", "-6", "-6", "3", "6", "6")
+    cli("select", "b", "--box", "9", "-6", "-6", "18", "6", "6")
+    code, out = cli("separate", "--seed-a", "a", "--seed-b", "b", "--voxel", "0.1", "--margin", "1")
     assert code == 0, out
     assert out["shells_delta"] == 1 and out["contacts"] == 3
     info = cli("info")[1]
     assert info["components"] == 2 and info["genus"] == 0
+    assert cli("validate")[0] == 0
+
+
+def test_separate_splits_parts_fused_over_an_area(cli, stl) -> None:
+    """Two spheres overlapping in a 6 mm wide disc: no surface loop to patch, cut by volume."""
+    b = icosphere(5.0, 4)
+    b.apply_translation([8, 0, 0])
+    cli("init", stl(boolean(icosphere(5.0, 4), b, "union")))
+    cli("select", "a", "--box", "-6", "-6", "-6", "2", "6", "6")
+    cli("select", "b", "--box", "6", "-6", "-6", "14", "6", "6")
+    code, out = cli("separate", "--seed-a", "a", "--seed-b", "b", "--gap", "0.3", "--voxel", "0.1")
+    assert code == 0, out
+    assert out["shells_delta"] == 1 and out["chips_removed"] == 0
+    assert cli("validate")[0] == 0
+    code, shells = cli("find", "shells")
+    assert [i["debris"] for i in shells["items"]] == [False, False]
+    # the parts met at x = 4 (the plane of the fused disc); now 0.3 apart
+    xs = sorted((i["bbox"][1][0], i["bbox"][0][0]) for i in shells["items"])
+    assert abs((xs[1][1] - xs[0][0]) - 0.3) < 0.08
+
+
+def test_separate_cuts_bridges_only(cli, stl, tmp_path) -> None:
+    """Two blocks 0.2 apart joined by one rod: the rod is cut, the facing sides (closer than
+    the 0.3 gap but not joined) keep every vertex."""
+    a = cube(10.0, 3)
+    a.apply_translation([-5, 0, 0])
+    b = cube(10.0, 3)
+    b.apply_translation([5.2, 0, 0])
+    rod = trimesh.creation.cylinder(radius=1.0, height=2.0, sections=24)
+    rod.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [0, 1, 0]))
+    cli("init", stl(boolean(a, b, "union", rod)))
+    before = Workspace.open(tmp_path / ".meshwork").load()
+    facing = np.flatnonzero(
+        (np.abs(before.vertices[:, 0] - 0.1) < 0.2) & (np.abs(before.vertices[:, 1:]) > 2.5).any(1)
+    )
+    assert len(facing) > 20
+    cli("select", "a", "--box", "-11", "-6", "-6", "-3", "6", "6")
+    cli("select", "b", "--box", "3", "-6", "-6", "11", "6", "6")
+    code, out = cli("separate", "--seed-a", "a", "--seed-b", "b", "--gap", "0.3", "--voxel", "0.05")
+    assert code == 0, out
+    assert out["shells_delta"] == 1 and out["contacts"] == 1
+    after = Workspace.open(tmp_path / ".meshwork").load()
+    kept = {tuple(p) for p in after.vertices.round(5).tolist()}
+    assert all(tuple(p) in kept for p in before.vertices[facing].round(5).tolist())
     assert cli("validate")[0] == 0
 
 

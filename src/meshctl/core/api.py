@@ -319,6 +319,7 @@ def select(
     *,
     sphere: tuple[float, float, float, float] | None = None,
     box: tuple[float, float, float, float, float, float] | None = None,
+    shell: tuple[float, float, float] | None = None,
     ids: list[int] | None = None,
     all_vertices: bool = False,
     rerun: bool = False,
@@ -327,9 +328,16 @@ def select(
 ) -> dict[str, Any]:
     """Create or update a named selection on the head revision."""
     sel_mod.check_name(name)
-    sources = [sphere is not None, box is not None, ids is not None, all_vertices, rerun]
+    sources = [
+        sphere is not None,
+        box is not None,
+        shell is not None,
+        ids is not None,
+        all_vertices,
+        rerun,
+    ]
     if sum(sources) > 1:
-        raise UsageError("give only one of --sphere, --box, --ids, --all, --rerun")
+        raise UsageError("give only one of --sphere, --box, --shell, --ids, --all, --rerun")
     if expand_rings < 0:
         raise UsageError("--expand-rings must be >= 0")
     mesh = ws.load()
@@ -353,6 +361,10 @@ def select(
             op = sel_mod.SelectOp(
                 mode=mode, kind="box", params=list(box), expand_rings=expand_rings
             )
+        elif shell is not None:
+            op = sel_mod.SelectOp(
+                mode=mode, kind="shell", params=list(shell), expand_rings=expand_rings
+            )
         elif ids is not None:
             op = sel_mod.SelectOp(
                 mode=mode, kind="ids", params=[float(i) for i in ids], expand_rings=expand_rings
@@ -362,7 +374,9 @@ def select(
         elif expand_rings > 0:
             op = sel_mod.SelectOp(mode="replace", kind="expand", expand_rings=expand_rings)
         else:
-            raise UsageError("give one of --sphere, --box, --ids, --all, --rerun or --expand-rings")
+            raise UsageError(
+                "give one of --sphere, --box, --shell, --ids, --all, --rerun or --expand-rings"
+            )
         needs_existing = op.kind == "expand" or op.mode != "replace"
         exists = (ws.selections_dir / f"{name}.json").is_file()
         if needs_existing and exists:

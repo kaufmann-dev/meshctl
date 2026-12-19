@@ -149,20 +149,82 @@ def relax(mesh: Mesh, vertices: IndexArray, iterations: int, force: float) -> Me
     return out
 
 
-def graph_cut(
-    mesh: Mesh, source: IndexArray, sink: IndexArray, metric: str = "dihedral"
-) -> NDArray[np.bool_]:
-    """Split the faces into the source side and the sink side along the cheapest closed cut
-    (sharp concave edges are cheap with ``dihedral``/``curvature``). True = source side."""
+def graph_cut(mesh: Mesh, source: IndexArray, sink: IndexArray) -> NDArray[np.bool_]:
+    """Split the faces into the source side and the sink side along the shortest closed cut
+    (minimum total edge length). True = source side."""
     m = to_mr(mesh)
-    edge_metric = {
-        "dihedral": mm.edgeDihedralAngleMetric,
-        "curvature": mm.edgeCurvMetric,
-    }[metric](m)
     side = mm.segmentByGraphCut(
-        m.topology, face_bits(source, mesh.n_faces), face_bits(sink, mesh.n_faces), edge_metric
+        m.topology,
+        face_bits(source, mesh.n_faces),
+        face_bits(sink, mesh.n_faces),
+        mm.edgeLengthMetric(m),
     )
     return mask(side, mesh.n_faces)
+
+
+# --------------------------------------------------------------------------- volumes
+
+
+def signed_distance_grid(
+    ref: mm.Mesh, lo: FloatArray, shape: tuple[int, int, int], voxel: float
+) -> NDArray[np.float32]:
+    """Signed distance to ``ref`` (negative inside) at grid points ``lo + voxel * (i, j, k)``,
+    computed one x-slab at a time to bound memory."""
+    out = np.empty(shape, dtype=np.float32)
+    ys = lo[1] + voxel * np.arange(shape[1])
+    zs = lo[2] + voxel * np.arange(shape[2])
+    yy, zz = np.meshgrid(ys, zs, indexing="ij")
+    step = max(1, 4_000_000 // (shape[1] * shape[2]))
+    for i0 in range(0, shape[0], step):
+        xs = lo[0] + voxel * np.arange(i0, min(shape[0], i0 + step))
+        pts = np.empty((len(xs), shape[1], shape[2], 3))
+        pts[..., 0] = xs[:, None, None]
+        pts[..., 1] = yy
+        pts[..., 2] = zz
+        out[i0 : i0 + len(xs)] = signed_distances(ref, pts.reshape(-1, 3)).reshape(pts.shape[:3])
+    return out
+
+
+def iso_surface(field: NDArray[np.float32], lo: FloatArray, voxel: float) -> mm.Mesh:
+    """Closed surface of ``field < 0`` sampled at ``lo + voxel * (i, j, k)`` (marching cubes)."""
+    data = np.ascontiguousarray(field, dtype=np.float32)
+    # the stub names the parameter `3DvoxelsArray` (not an identifier), so pyright sees none
+    vol = mn.simpleVolumeFrom3Darray(data)  # pyright: ignore[reportCallIssue]
+    vol.voxelSize = mm.Vector3f(voxel, voxel, voxel)
+    p = mm.MarchingCubesParams()
+    p.iso = 0.0
+    p.lessInside = True
+    o = np.asarray(lo, dtype=np.float64) - 0.5 * voxel  # marching cubes puts voxel i at i + 0.5
+    p.origin = mm.Vector3f(float(o[0]), float(o[1]), float(o[2]))
+    return mm.marchingCubes(vol, p)
+
+
+def subtract(m: mm.Mesh, tools: list[mm.Mesh]) -> mm.Mesh:
+    """``m`` minus each closed tool mesh in turn (exact mesh booleans)."""
+    for tool in tools:
+        r = mm.boolean(m, tool, mm.BooleanOperation.DifferenceAB)
+        if not r.valid():
+            raise RuntimeError(f"boolean failed: {r.errorString}")
+        m = r.mesh
+    return m
+
+
+def decimate_faces(m: mm.Mesh, faces: IndexArray, max_error: float) -> None:
+    """Collapse edges inside ``faces`` of ``m`` in place within ``max_error`` of the surface;
+    the region's border stays put."""
+    s = mm.DecimateSettings()
+    s.strategy = mm.DecimateStrategy.MinimizeError
+    s.maxError = float(max_error)
+    s.region = face_bits(faces, int(m.topology.faceSize()))
+    s.touchBdVerts = False
+    s.packMesh = True
+    mm.decimateMesh(m, s)
+
+
+def arrays(m: mm.Mesh) -> tuple[FloatArray, IntArray]:
+    """Vertices (float64) and faces of a packed MeshLib mesh."""
+    verts = np.asarray(mn.getNumpyVerts(m), dtype=np.float64)
+    return verts, np.asarray(mn.getNumpyFaces(m.topology), dtype=np.int64)
 
 
 def vert_bits(ids: IndexArray, n: int) -> mm.VertBitSet:

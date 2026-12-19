@@ -18,7 +18,8 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
 5. `meshctl pick <meta> U V [U V ...] --json`: pixels in the full sheet (tiles are resolved
    automatically) → `point`, `face`, nearest `vertex`, `normal`.
 6. `meshctl select NAME --sphere X Y Z R --json`: around a picked point. Refine with
-   `--mode add|subtract|intersect`, `--box`, `--ids`, `--expand-rings K`.
+   `--mode add|subtract|intersect`, `--box`, `--shell X Y Z` (whole shell), `--ids`,
+   `--expand-rings K`.
 7. Inspect:
    - `meshctl render --view orbit --selection NAME`: 3x3 views tilted around the region.
    - `meshctl render-ids NAME`: wireframe with each visible vertex ID labelled (≤ 200).
@@ -48,7 +49,7 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
 
 | Kind      | Finds                                                             | Item fields                                                            | Options (default)        |
 | --------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------ |
-| `shells`  | Every connected shell; debris (< 1 % of the largest volume) first | `vertex`, `volume`, `area`, `debris`                                   | `--min-volume`           |
+| `shells`  | Every connected shell; debris (< 1 % of the largest volume) first | `vertex`, `volume`, `area`, `gap` (to the nearest shell), `debris`     | `--min-volume`           |
 | `handles` | One band of faces per tunnel (genus), narrowest first             | `girth`, `loop_lengths`, `separates` (removing it splits the shell)    | `--max-length` (20)      |
 | `pockets` | Walls and floor of slits narrower than the width, largest first   | `area`, `min_width`, `depth`, `rim_length`, `disc` (one rim, no holes) | `--width` (1)            |
 | `thin`    | Walls thinner than the minimum, largest area first                | `area`, `min_thickness`                                                | `--min` (0.8)            |
@@ -120,7 +121,7 @@ Operators run a whole repair as one revision: `--selection NAME` names the regio
 | -------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------ |
 | `fill-pocket -s S [--grow 1]`                | Replaces a disc of surface by a smooth patch across its rim (closes slits, crevices) | no topology change |
 | `close-handle -s S [--allow-split]`          | Cuts each handle band out and patches both openings                                  | genus −1 per band  |
-| `separate --seed-a A --seed-b B [--band 1]`  | Graph cut between two seed selections along creases; cuts and patches every contact  | one more shell     |
+| `separate --seed-a A --seed-b B [--gap 0.2]` | Cuts every contact between two parts through the solid, also fused ones, leaving gap | one more shell     |
 | `coarsen -s S --max-error E`                 | Decimates within E of the surface; border fixed                                      | no topology change |
 | `remesh -s S --edge L [--max-deviation D]`   | Rebuilds triangles at edge length L on the same surface                              | no topology change |
 | `smooth -s S [--iterations 5] [--force 0.3]` | Volume-preserving relaxation of the interior; border fixed; IDs kept                 | no topology change |
@@ -135,10 +136,19 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
   find.pockets.N`, `close-handle` each band, then `find pockets` again.
 - **Hole through a thin plate (see-through)**: it is a handle: `find handles --sphere ...` →
   `close-handle -s find.handles.N` (one patch on each side of the plate).
-- **Separate the mandible**: `select jaw --sphere <on the mandible body> 3`, `select skull
-  --sphere <on the cranium> 3`, `separate --seed-a jaw --seed-b skull`. `contacts` reports how
-  many tooth contacts were cut; `still_connected` means one was missed (widen `--band`).
-- **Debris**: `find shells` → the `next` command (`delete-shell`).
+- **Separate two parts (e.g. the mandible)**: seeds must be large and reach close to every
+  contact, because the shortest surface cut between them decides where the contacts are; small
+  seeds are just cut around. Build them from boxes: `select jaw --box <below the teeth>`, then
+  `--mode add --box` over each condyle head up to just under the joint space (find it with
+  `slice`); `select skull --box <the vault>`. `separate --seed-a jaw --seed-b skull` voxelizes a
+  `--margin` (4) box around each contact, splits the bone at its narrowest bridges and cuts
+  them with `--gap` (0.2) clearance (`--voxel`, default gap / 3); surfaces that are only close
+  are not touched. `zones` lists each box. `still_connected`: a seed misses a part or a
+  contact lies outside every zone (grow the seeds, raise `--margin`). Check the cut with
+  `slice` through each contact.
+- **Debris**: `find shells` → the `next` command (`delete-shell`). `gap` is the distance to
+  the nearest other shell: a fragment floating a few mm away is debris, a part touching
+  another (gap ≈ 0) is not. `select NAME --shell X Y Z` selects a whole shell.
 - Atomic edits remain for fine control: `move` reshapes without changing topology;
   `cap-band` removes a handle through a ring of faces you choose.
 

@@ -73,14 +73,14 @@ Add `--json` to any command for compact JSON on stdout (`{"ok": true, ...}` or
 | `pick <meta.json> U V [U V ...]`                        | Pixels of a render or slice back to 3D point, face, vertex and normal                                                         |
 | `render-ids <selection>`                                | Labelled vertex IDs for a small selection (default cap 200; `--clip R` too)                                                   |
 | `slice --axis x\|y\|z` or `--normal NX NY NZ`           | 2D cross-section through `--through X Y Z` or `--selection`                                                                   |
-| `select <name>`, `selections`                           | `--sphere`, `--box`, `--ids`, `--all`, `--rerun`; `--mode`, `--expand-rings`                                                  |
+| `select <name>`, `selections`                           | `--sphere`, `--box`, `--shell`, `--ids`, `--all`, `--rerun`; `--mode`, `--expand-rings`                                       |
 | `regions`                                               | Named regions: selections called `region.NAME`                                                                                |
 | `query <name>`                                          | `(id, x, y, z, nx, ny, nz)` table, `--with-edges`, default cap 300 (`--limit`)                                                |
 | `move`, `split-edge`, `collapse-edge`, `flip-edge`      | JSON batches via `--file` or `--stdin`; `--full-check` validates the whole mesh                                               |
 | `cap-band`                                              | Remove a handle: cut out a ring of faces and cap both openings (plugs a tunnel, cuts a pillar)                                |
 | `delete-shell`                                          | Delete whole shells (debris) via a JSON batch `[{"vertex": id}]`                                                              |
 | `transform`                                             | Whole-mesh `--translate`, `--rotate AXIS DEG`, `--matrix` and/or `--scale` (no reflections), or `--frankfort`                 |
-| `fill-pocket`, `close-handle`, `separate`               | Repair operators: close a slit, close a tunnel, split a shell in two (e.g. the mandible)                                      |
+| `fill-pocket`, `close-handle`, `separate`               | Repair operators: close a slit, close a tunnel, cut two fused parts apart (e.g. the mandible)                                 |
 | `coarsen`, `remesh`, `smooth`                           | Region operators on a selection: decimate, rebuild triangles, relax                                                           |
 | `lock`                                                  | Keep every later edit within a deviation of a reference revision; protect selections                                          |
 | `export <out.stl\|.ply\|.obj\|.3mf>`                    | Write the file labelled with revision and units (`--ascii` STL, `--lod E` decimated copy); validates fully unless known valid |

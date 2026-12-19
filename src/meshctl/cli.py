@@ -526,6 +526,10 @@ def select(
         tuple[float, float, float, float, float, float] | None,
         typer.Option(help="XMIN YMIN ZMIN XMAX YMAX ZMAX"),
     ] = None,
+    shell: Annotated[
+        tuple[float, float, float] | None,
+        typer.Option(help="X Y Z: the whole shell nearest this point."),
+    ] = None,
     ids: Annotated[str | None, typer.Option(help="Comma-separated vertex IDs.")] = None,
     all: Annotated[bool, typer.Option("--all", help="Every vertex.")] = False,
     rerun: Annotated[
@@ -544,6 +548,7 @@ def select(
             name,
             sphere=sphere,
             box=box,
+            shell=shell,
             ids=_parse_ids(ids) if ids is not None else None,
             all_vertices=all,
             rerun=rerun,
@@ -867,16 +872,20 @@ def close_handle(
 @handled
 def separate(
     ctx: typer.Context,
-    seed_a: Annotated[str, typer.Option(help="Selection on the first part.")],
-    seed_b: Annotated[str, typer.Option(help="Selection on the second part.")],
-    band: Annotated[int, typer.Option(help="Rings of faces cut out along the cut.")] = 1,
-    metric: Annotated[str, typer.Option(help="Cut along: dihedral | curvature.")] = "dihedral",
+    seed_a: Annotated[str, typer.Option(help="Selection covering the first part.")],
+    seed_b: Annotated[str, typer.Option(help="Selection covering the second part.")],
+    gap: Annotated[float, typer.Option(help="Clearance left between the parts.")] = 0.2,
+    voxel: Annotated[
+        float | None, typer.Option(help="Voxel size in the contact zones (default gap / 3).")
+    ] = None,
+    margin: Annotated[float, typer.Option(help="Zone size around each contact.")] = 4.0,
     full_check: FullOpt = False,
     json_out: JsonOpt = False,
 ) -> None:
-    """Split one shell in two (e.g. mandible from cranium): a graph cut between the seeds
-    finds the cheapest cut along creases, every contact on it is cut and patched."""
-    emit(api.separate(_ws(ctx), seed_a, seed_b, band, metric, full_check), json_out)
+    """Split one shell in two (e.g. mandible from cranium), also where the parts are fused:
+    the shortest cut between the seeds marks the contacts, each is cut through the solid along
+    the narrowest bridges, leaving --gap between the parts."""
+    emit(api.separate(_ws(ctx), seed_a, seed_b, gap, voxel, margin, full_check), json_out)
 
 
 @app.command()

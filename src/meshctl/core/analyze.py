@@ -14,7 +14,7 @@ import scipy.sparse as sp
 from numpy.typing import NDArray
 from scipy.sparse.csgraph import connected_components
 
-from .mesh import FloatArray, IndexArray, Mesh
+from .mesh import FloatArray, IndexArray, IntArray, Mesh
 
 BoolArray = NDArray[np.bool_]
 
@@ -176,9 +176,35 @@ def _touches(ids: IndexArray, restrict: BoolArray | None) -> bool:
 # --------------------------------------------------------------------------- finders
 
 
+def shell_gaps(mesh: Mesh, flabel: IntArray, n: int) -> FloatArray:
+    """Per shell: the distance from its vertices to the nearest other shell's vertices
+    (``inf`` for a single shell). Shells whose boxes are farther than the best so far are
+    skipped, so the cost stays near one query per shell."""
+    from scipy.spatial import KDTree
+
+    verts = [np.unique(mesh.faces[flabel == s]) for s in range(n)]
+    lo = np.array([mesh.vertices[v].min(axis=0) for v in verts]) if n else np.zeros((0, 3))
+    hi = np.array([mesh.vertices[v].max(axis=0) for v in verts]) if n else np.zeros((0, 3))
+    trees: dict[int, KDTree] = {}
+    out = np.full(n, np.inf)
+    for s in range(n):
+        box = np.linalg.norm(np.maximum(0, np.maximum(lo - hi[s], lo[s] - hi)), axis=1)
+        for t in np.argsort(box):
+            if t == s:
+                continue
+            if box[t] >= out[s]:
+                break
+            if t not in trees:
+                trees[t] = KDTree(mesh.vertices[verts[t]])
+            out[s] = min(out[s], float(trees[t].query(mesh.vertices[verts[s]])[0].min()))
+    return out
+
+
 def find_shells(mesh: Mesh, restrict: BoolArray | None, min_volume: float | None) -> list[Finding]:
-    """Every shell; debris (tiny volume) first, smallest first, then the rest largest first."""
+    """Every shell; debris (tiny volume) first, smallest first, then the rest largest first.
+    ``gap`` tells loose fragments (floating near another shell) from separate parts."""
     n, flabel = mesh.shells()
+    gaps = shell_gaps(mesh, flabel, n)
     vol = np.bincount(flabel, weights=mesh.signed_volumes(), minlength=n)
     biggest = float(np.abs(vol).max()) if n else 0.0
     out = []
@@ -198,6 +224,7 @@ def find_shells(mesh: Mesh, restrict: BoolArray | None, min_volume: float | None
                     "vertex": int(corners[0, 0]),
                     "volume": float(vol[s]),
                     "area": _area(mesh, faces),
+                    "gap": float(gaps[s]) if np.isfinite(gaps[s]) else None,
                     "debris": debris,
                 },
                 f"delete-shell --stdin <<< '[{{\"vertex\": {int(corners[0, 0])}}}]'"

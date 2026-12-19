@@ -67,6 +67,16 @@ def test_find_thin_plate_slivers_and_debris(cli, stl) -> None:
     first = out["items"][0]
     assert first["debris"] and first["centroid"][0] > 25 and "delete-shell" in first["next"]
     assert not out["items"][1]["debris"]
+    # the fragment floats 19.5 from the sphere (vertex to vertex, icosphere radii 10 and 0.5)
+    assert all(abs(i["gap"] - 19.5) < 0.01 for i in out["items"])
+
+
+def test_select_shell_takes_the_shell_nearest_a_point(cli, stl) -> None:
+    cli("init", stl(trimesh.util.concatenate([icosphere(5.0, 2), _moved(icosphere(5.0, 2), 12)])))
+    code, out = cli("select", "right", "--shell", "20", "0", "0")
+    assert code == 0 and out["count"] == 162 and out["bbox"][0][0] > 6.9
+    code, out = cli("select", "right", "--mode", "add", "--shell", "0", "0", "0")
+    assert out["count"] == 324
 
 
 def test_find_replaces_old_items_and_cannot_rerun(cli, stl) -> None:

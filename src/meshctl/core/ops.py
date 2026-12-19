@@ -343,49 +343,62 @@ def separate(
     ws: Workspace,
     seed_a: str,
     seed_b: str,
-    band: int = 1,
-    metric: str = "dihedral",
+    gap: float = 0.2,
+    voxel: float | None = None,
+    margin: float = 4.0,
     full_check: bool = False,
 ) -> dict[str, Any]:
-    """Split one shell into two: a graph cut between the seed regions finds the cheapest closed
-    cut (along creases), and every contact it crosses is cut out and patched on both sides."""
-    if band < 1:
-        raise UsageError("--band must be >= 1")
-    if metric not in ("dihedral", "curvature"):
-        raise UsageError("--metric must be dihedral or curvature")
+    """Split one shell in two through the solid (see :mod:`.contacts`): the shortest surface
+    cut between the seeds marks each contact, and each contact is cut along the narrowest
+    bridges between the parts, leaving ``gap`` between them. Works for parts fused over an
+    area (teeth in occlusion, a joint without joint space)."""
+    if not gap > 0:
+        raise UsageError("--gap must be positive")
+    if voxel is not None and not voxel > 0:
+        raise UsageError("--voxel must be positive")
+    if not margin > 0:
+        raise UsageError("--margin must be positive")
+    step = voxel if voxel is not None else gap / 3
 
     def build(mesh: Mesh) -> Plan:
-        from . import mr
+        from . import contacts, mr
 
-        src = _region(mesh, _ids(ws, seed_a, mesh), seed_a)
-        snk = _region(mesh, _ids(ws, seed_b, mesh), seed_b)
-        if np.intersect1d(src, snk).size:
+        a = _ids(ws, seed_a, mesh)
+        b = _ids(ws, seed_b, mesh)
+        src = _region(mesh, a, seed_a)
+        snk = _region(mesh, b, seed_b)
+        if np.intersect1d(a, b).size:
             raise UsageError("--seed-a and --seed-b overlap")
         _, flabel = mesh.shells()
         if not np.intersect1d(flabel[src], flabel[snk]).size:
             raise UsageError("the seeds are on different shells already")
-        side = mr.graph_cut(mesh, src, snk, metric)
-        on_a = np.zeros(mesh.n_vertices, dtype=bool)
-        on_b = np.zeros(mesh.n_vertices, dtype=bool)
-        on_a[mesh.faces[side].ravel()] = True
-        on_b[mesh.faces[~side].ravel()] = True
-        cut = np.flatnonzero(on_a & on_b)
-        faces = mesh.faces_touching(mesh.ring_expand(cut, band - 1))
-        contacts = len(an.face_clusters(mesh.faces, faces))
+        side = mr.graph_cut(mesh, src, snk)
+        found = contacts.zones(mesh, side, margin)
+        in_zone = np.zeros(mesh.n_vertices, dtype=bool)
+        for z in found:
+            in_zone |= z.contains(mesh.vertices)
+        target = np.flatnonzero(in_zone)
+
+        def recipe(vox: float) -> Recipe:
+            def run(p: Mesh) -> Candidate:
+                out, o2n, info = contacts.separate(p, side, a, b, found, gap, vox, margin)
+                return Candidate(out, o2n, target, info)
+
+            return run
+
         return Plan(
-            _fill_ladder(faces, mesh),
+            [recipe(step), recipe(step * 0.75)],
             lambda g, s: s == 1,
             "one more shell",
             reason="still_connected",
-            hint="the cut missed a contact: widen --band, try --metric curvature, or move "
-            "the seeds further from the contacts",
-            info={"contacts": contacts, "side_a_faces": int(side.sum())},
+            hint="a contact lies outside every zone or the seeds miss a part: grow the seeds "
+            "toward the contacts (e.g. `select --box` up to the joint space) or raise --margin",
         )
 
     return run_operator(
         ws,
         "separate",
-        {"seed_a": seed_a, "seed_b": seed_b, "band": band, "metric": metric},
+        {"seed_a": seed_a, "seed_b": seed_b, "gap": gap, "voxel": step, "margin": margin},
         build,
         full_check=full_check,
     )

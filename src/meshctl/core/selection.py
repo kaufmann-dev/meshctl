@@ -21,7 +21,7 @@ class SelectOp(BaseModel):
     """One recorded selection step (replayable with ``--rerun``)."""
 
     mode: Mode = "replace"
-    kind: Literal["sphere", "box", "ids", "all", "expand", "found"]
+    kind: Literal["sphere", "box", "shell", "ids", "all", "expand", "found"]
     params: list[float] = Field(default_factory=list)
     expand_rings: int = 0
 
@@ -63,6 +63,11 @@ def evaluate_op(mesh: Mesh, op: SelectOp, current: IntArray) -> IntArray:
         if np.any(hi < lo):
             raise UsageError("box needs xmin ymin zmin xmax ymax zmax with min <= max")
         region = np.flatnonzero(np.all((v >= lo) & (v <= hi), axis=1))
+    elif op.kind == "shell":  # the whole shell nearest the point
+        nearest = int(np.argmin(((v - np.array(op.params)) ** 2).sum(axis=1)))
+        _, flabel = mesh.shells()
+        shell = flabel[mesh.faces_touching(np.array([nearest]))[0]]
+        region = np.unique(mesh.faces[flabel == shell]).astype(np.int64)
     elif op.kind == "ids":
         region = np.unique(np.asarray(op.params, dtype=np.int64))
         bad = region[(region < 0) | (region >= mesh.n_vertices)]
@@ -113,7 +118,7 @@ def load(ws: Workspace, name: str) -> Selection:
     return Selection.model_validate_json(path.read_text())
 
 
-GEOMETRIC_OPS = frozenset({"sphere", "box", "all", "expand"})
+GEOMETRIC_OPS = frozenset({"sphere", "box", "shell", "all", "expand"})
 
 
 @dataclass(slots=True)
