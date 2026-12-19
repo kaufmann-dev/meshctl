@@ -31,7 +31,14 @@ from .camera import (
 from .edits import run_edit, run_transform, transform_matrix
 from .errors import InvalidMeshError, NotFoundError, UsageError
 from .geometry import RayCaster
+from .lock import clear_lock, set_lock
 from .mesh import FloatArray, IntArray, Mesh, cross, unit
+from .ops import close_handle as close_handle
+from .ops import coarsen as coarsen
+from .ops import fill_pocket as fill_pocket
+from .ops import remesh as remesh
+from .ops import separate as separate
+from .ops import smooth as smooth
 from .stlio import load_stl_soup, weld, write_stl
 from .validate import DEFAULT_LIMIT, ValidationReport, validate_full
 from .workspace import Workspace
@@ -202,6 +209,12 @@ def _summary(meta: Any) -> str:
         return f"deleted {len(res.get('deleted_shells', []))} shells (IDs remapped)"
     if meta.command == "transform":
         return "transformed the whole mesh"
+    if meta.command in ("fill-pocket", "close-handle", "separate", "coarsen", "remesh", "smooth"):
+        where = meta.args.get("selection") or f"{meta.args.get('seed_a')}|{meta.args.get('seed_b')}"
+        return (
+            f"{meta.command} {where}: genus {res.get('genus_delta', 0):+d}, "
+            f"shells {res.get('shells_delta', 0):+d}"
+        )
     return meta.command
 
 
@@ -392,10 +405,12 @@ def transform(
     return run_transform(ws, m)
 
 
-def edit(ws: Workspace, kind: str, raw: Any, full_check: bool = False) -> dict[str, Any]:
+def edit(
+    ws: Workspace, kind: str, raw: Any, full_check: bool = False, allow: str | None = None
+) -> dict[str, Any]:
     """Apply one batch of ``move``/``split-edge``/``collapse-edge``/``flip-edge``/``cap-band``/
     ``delete-shell``."""
-    return run_edit(ws, kind, raw, full_check)
+    return run_edit(ws, kind, raw, full_check, allow)
 
 
 # --------------------------------------------------------------------------- rendering
@@ -1176,3 +1191,24 @@ def report(ws: Workspace, reference: int | None = None) -> dict[str, Any]:
         out["deviation"] = _r(_deviation(ws, rev, mesh, ws.resolve(reference)))
     out["seconds"] = round(time.perf_counter() - t0, 2)
     return out
+
+
+def lock(
+    ws: Workspace,
+    max_deviation: float | None = None,
+    reference: int | None = None,
+    protect: list[str] | None = None,
+    off: bool = False,
+) -> dict[str, Any]:
+    """Show, set (``max_deviation``) or clear (``off``) the anatomy lock."""
+    if off:
+        if max_deviation is not None or reference is not None or protect:
+            raise UsageError("--off takes no other options")
+        clear_lock(ws)
+        return {"lock": None}
+    if max_deviation is None:
+        if reference is not None or protect:
+            raise UsageError("--reference and --protect need --max-deviation")
+        current = ws.config().lock
+        return {"lock": current.model_dump() if current else None}
+    return {"lock": set_lock(ws, max_deviation, reference, protect or []).model_dump()}

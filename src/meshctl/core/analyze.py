@@ -19,6 +19,7 @@ from .mesh import FloatArray, IndexArray, Mesh
 BoolArray = NDArray[np.bool_]
 
 KINDS = ("shells", "handles", "pockets", "thin", "slivers", "creases")
+POCKET_GROW = 1  # rings fill-pocket adds to a pocket by default (its --grow)
 DEBRIS_FRACTION = 0.01
 
 
@@ -427,21 +428,23 @@ def detail(mesh: Mesh, f: Finding, splitter: ShellSplitter | None = None) -> Non
         f.metrics["separates"] = splitter.separates(f.faces)
     if f.kind == "creases":
         f.faces = mesh.faces_touching(f.vertices) if f.vertices is not None else f.faces
-    if f.kind != "pockets":
+    if f.kind != "pockets" or f.vertices is None:
         return
-    filled = fill_islands(mesh, f.faces)
+    # Describe the region fill-pocket replaces by default: the pocket grown by POCKET_GROW rings
+    # (which also joins pieces that touch only along edges).
+    grown = inside_faces(mesh, mesh.ring_expand(f.vertices, POCKET_GROW))
+    filled = fill_islands(mesh, grown)
     topo = patch_topology(mesh.faces[filled])
     loops = topo.pop("_loops")
     disc = topo["components"] == 1 and topo["euler"] == 1 and topo["loops"] == 1
     f.faces = filled
-    f.vertices = np.unique(mesh.faces[filled])
     rim = max(loops, key=len) if loops else []
     f.metrics.update(
         area=_area(mesh, filled),
         disc=disc,
         topology=topo,
         rim_length=loop_length(mesh.vertices, rim) if rim else 0.0,
-        depth=_depth(mesh, f.vertices, rim) if rim else 0.0,
+        depth=_depth(mesh, np.unique(mesh.faces[filled]), rim) if rim else 0.0,
     )
     f.next = "fill-pocket --selection {sel}" if disc else "find handles --within {sel}"
 

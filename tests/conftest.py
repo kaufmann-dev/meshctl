@@ -60,6 +60,66 @@ def torus(major: float = 10.0, minor: float = 3.0, nu: int = 24, nv: int = 12) -
     return trimesh.Trimesh(v, f, process=False)
 
 
+def boolean(
+    a: trimesh.Trimesh, b: trimesh.Trimesh, op: str, *more: trimesh.Trimesh
+) -> trimesh.Trimesh:
+    """MeshLib boolean (``union`` or ``difference``) of a with b (and more), cleaned of the
+    float32-degenerate slivers booleans leave, so the result passes ``meshctl init``."""
+    import meshlib.mrmeshpy as mm
+
+    from meshctl.core import mr
+    from meshctl.core.mesh import Mesh, to_float32_grid
+
+    def conv(t: trimesh.Trimesh) -> mm.Mesh:
+        return mr.to_mr(Mesh(to_float32_grid(t.vertices), np.asarray(t.faces)))
+
+    kind = {"union": mm.BooleanOperation.Union, "difference": mm.BooleanOperation.DifferenceAB}
+    m = conv(a)
+    for other in (b, *more):
+        res = mm.boolean(m, conv(other), kind[op])
+        assert res.valid(), res.errorString
+        m = res.mesh
+    p = mm.FixMeshDegeneraciesParams()
+    p.maxDeviation = 1e-3
+    p.tinyEdgeLength = 1e-3
+    mm.fixMeshDegeneracies(m, p)
+    out, _ = mr.from_mr(m, 0)
+    return trimesh.Trimesh(out.vertices, out.faces, process=False)
+
+
+def slit_sphere() -> trimesh.Trimesh:
+    """Sphere (r 10) with a 0.6 mm wide slit cut 4 mm deep into its top along Y."""
+    blade = trimesh.creation.box(extents=[0.6, 12, 8])
+    blade.apply_translation([0, 0, 10])
+    for _ in range(5):
+        blade = blade.subdivide()
+    return boolean(icosphere(10.0, 4), blade, "difference")
+
+
+def drilled_plate() -> trimesh.Trimesh:
+    """20 x 20 x 0.8 plate with a 3 mm hole through its centre (genus 1)."""
+    plate = trimesh.creation.box(extents=[20, 20, 0.8])
+    for _ in range(4):
+        plate = plate.subdivide()
+    drill = trimesh.creation.cylinder(radius=1.5, height=4.0, sections=32)
+    for _ in range(2):
+        drill = drill.subdivide()
+    return boolean(plate, drill, "difference")
+
+
+def dumbbell() -> trimesh.Trimesh:
+    """Two r-5 spheres 12 apart joined by three thin necks (one shell, genus 2)."""
+    b = icosphere(5.0, 4)
+    b.apply_translation([12, 0, 0])
+    necks = []
+    for y, z in [(0, 0), (2.5, 2), (-2.5, -1.5)]:
+        n = trimesh.creation.cylinder(radius=0.6, height=6.0, sections=24)
+        n.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [0, 1, 0]))
+        n.apply_translation([6.0, y, z])
+        necks.append(n)
+    return boolean(icosphere(5.0, 4), b, "union", *necks)
+
+
 def write_stl(mesh: trimesh.Trimesh, path: Path) -> Path:
     """Export as binary STL (triangle soup, like real inputs)."""
     mesh.export(path)

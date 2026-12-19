@@ -14,7 +14,9 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
+from . import selection as sel_mod
 from .errors import EditRejectedError, UsageError
+from .lock import check_lock
 from .mesh import FloatArray, IntArray, Mesh, cross, dot, to_float32_grid, unit
 from .validate import (
     DEGENERATE_REL,
@@ -946,6 +948,11 @@ def _similarity_scale(m: FloatArray) -> float:
 def run_transform(ws: Workspace, matrix: FloatArray) -> dict[str, Any]:
     """Apply a similarity transform to the whole mesh as one revision (full validation)."""
     s = _similarity_scale(matrix)
+    if ws.config().lock is not None:
+        raise UsageError(
+            "transform moves every vertex away from the lock's reference: run `meshctl lock "
+            "--off`, transform, then lock again"
+        )
     head = ws.head
     mesh = ws.load(head)
     v = to_float32_grid(mesh.vertices @ matrix[:3, :3].T + matrix[:3, 3])
@@ -976,8 +983,13 @@ def run_transform(ws: Workspace, matrix: FloatArray) -> dict[str, Any]:
     }
 
 
-def run_edit(ws: Workspace, kind: str, raw: Any, full_check: bool = False) -> dict[str, Any]:
-    """Parse, apply, validate and commit one edit batch; raise on rejection (nothing written)."""
+def run_edit(
+    ws: Workspace, kind: str, raw: Any, full_check: bool = False, allow: str | None = None
+) -> dict[str, Any]:
+    """Parse, apply, validate and commit one edit batch; raise on rejection (nothing written).
+
+    With the lock on, only vertices of the ``allow`` selection may leave the reference surface.
+    """
     items = parse_items(kind, raw)
     head = ws.head
     mesh = ws.load(head)
@@ -991,6 +1003,8 @@ def run_edit(ws: Workspace, kind: str, raw: Any, full_check: bool = False) -> di
             f"{kind} rejected, no revision written: {report.summary()}",
             {"items": involved, "validation": report.to_dict()},
         )
+    target = sel_mod.resolve(ws, allow, mesh=mesh).ids if allow else np.zeros(0, dtype=np.int64)
+    locked = check_lock(ws, mesh, outcome.mesh, outcome.touched, outcome.old_to_new, target)
     meta = ws.commit(
         outcome.mesh,
         kind,
@@ -1011,5 +1025,6 @@ def run_edit(ws: Workspace, kind: str, raw: Any, full_check: bool = False) -> di
         "n_faces": meta.n_faces,
         "topology_changed": meta.topology_changed,
         **outcome.info,
+        **locked,
         "validation": {"scope": report.scope, "seconds": report.stats.get("seconds")},
     }

@@ -1,0 +1,499 @@
+"""Operators: multi-step MeshLib algorithms that each commit one revision.
+
+An operator plans its work on the head mesh: it resolves its region, checks preconditions and
+lists *recipes*, ways to build the candidate from the gentlest to the most forceful. Each recipe
+is tried in turn until one passes the validity gate. The winner must then change genus and
+shell count as expected, respect ``--max-deviation`` and the lock, and is committed.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from . import analyze as an
+from . import selection as sel_mod
+from .edits import EditOutcome, gate, inferred_validation
+from .errors import EditRejectedError, UsageError
+from .lock import check_lock, max_surface_deviation
+from .mesh import IndexArray, IntArray, Mesh
+from .workspace import Workspace
+
+
+@dataclass
+class Candidate:
+    """One recipe's result: the new mesh and the parent vertices it set out to change."""
+
+    mesh: Mesh
+    old_to_new: IntArray | None  # None: same vertex IDs (positions may differ)
+    target: IndexArray
+    info: dict[str, Any] = field(default_factory=dict)
+
+
+Recipe = Callable[[Mesh], Candidate]
+Allowed = Callable[[int, int], bool]  # (genus delta, shell delta) -> acceptable?
+
+
+@dataclass
+class Plan:
+    recipes: list[Recipe]
+    allowed: Allowed
+    expected: str
+    reason: str = "unexpected_topology"
+    hint: str | None = None
+    info: dict[str, Any] = field(default_factory=dict)
+
+
+def _face_keys(faces: IndexArray, n: int) -> np.ndarray:
+    """Orientation-preserving face keys (rotated to start at the smallest ID), as complex
+    numbers so that ``isin`` compares all three IDs exactly."""
+    f = np.asarray(faces, dtype=np.int64)
+    r = np.argmin(f, axis=1)
+    g = np.take_along_axis(f, (r[:, None] + np.arange(3)) % 3, axis=1)
+    return (g[:, 0] * n + g[:, 1]).astype(np.float64) + 1j * g[:, 2].astype(np.float64)
+
+
+def outcome_of(parent: Mesh, cand: Candidate) -> EditOutcome:
+    """Describe a candidate as an edit: which vertices moved, appeared or changed faces."""
+    child = cand.mesh
+    n0, n1 = parent.n_vertices, child.n_vertices
+    o2n = np.arange(n0) if cand.old_to_new is None else cand.old_to_new
+    alive = o2n >= 0
+    born = np.ones(n1, dtype=bool)
+    born[o2n[alive]] = False
+    surv = np.flatnonzero(alive)
+    moved = surv[np.any(parent.vertices[surv] != child.vertices[o2n[surv]], axis=1)]
+    pf = o2n[parent.faces]
+    whole = (pf >= 0).all(axis=1)
+    kp, kc = _face_keys(pf[whole], n1), _face_keys(child.faces, n1)
+    gone, added = ~np.isin(kp, kc), ~np.isin(kc, kp)
+    dead = pf[~whole]
+    touched = np.unique(
+        np.concatenate(
+            [
+                o2n[moved],
+                np.flatnonzero(born),
+                pf[whole][gone].ravel(),
+                dead[dead >= 0],
+                child.faces[added].ravel(),
+            ]
+        )
+    ).astype(np.int64)
+    remapped = not (n0 == n1 and np.array_equal(o2n, np.arange(n0)))
+    return EditOutcome(
+        mesh=child,
+        affected_faces=child.faces_touching(touched),
+        topology_changed=bool((~whole).any() or gone.any() or added.any()),
+        ids_remapped=remapped,
+        info=cand.info,
+        touched=touched,
+        old_to_new=o2n if remapped else None,
+    )
+
+
+def _genus(mesh: Mesh, shells: int) -> int:
+    chi = mesh.n_vertices - mesh.n_faces // 2  # closed: E = 3F/2
+    return (2 * shells - chi) // 2
+
+
+def run_operator(
+    ws: Workspace,
+    name: str,
+    args: dict[str, Any],
+    build: Callable[[Mesh], Plan],
+    *,
+    full_check: bool = False,
+    max_deviation: float | None = None,
+) -> dict[str, Any]:
+    """Plan, try recipes until one is valid, check expectations and the lock, commit."""
+    t0 = time.perf_counter()
+    head = ws.head
+    parent = ws.load(head)
+    plan = build(parent)
+    prior = ws.shell_state(head, parent)
+    tried: list[dict[str, Any]] = []
+    for attempt, recipe in enumerate(plan.recipes, 1):
+        try:
+            cand = recipe(parent)
+        except (RuntimeError, ValueError) as exc:
+            tried.append({"attempt": attempt, "error": str(exc)})
+            continue
+        out = outcome_of(parent, cand)
+        report = gate(out, full_check, parent, prior)
+        if report.valid:
+            break
+        tried.append({"attempt": attempt, "invalid": report.summary()})
+    else:
+        last = tried[-1].get("invalid") or tried[-1].get("error")
+        raise EditRejectedError(
+            f"{name} found no valid result in {len(plan.recipes)} attempts, no revision "
+            f"written (last: {last})",
+            {"reason": "invalid_result", "attempts": tried},
+        )
+    assert report.shells is not None
+    genus = _genus(out.mesh, report.shells.n) - _genus(parent, prior.n)
+    shells = report.shells.n - prior.n
+    if not plan.allowed(genus, shells):
+        details: dict[str, Any] = {
+            "reason": plan.reason,
+            "genus_delta": genus,
+            "shells_delta": shells,
+            "expected": plan.expected,
+        }
+        if plan.hint:
+            details["hint"] = plan.hint
+        raise EditRejectedError(
+            f"{name} rejected, no revision written: genus changed by {genus:+d} and shells by "
+            f"{shells:+d}, expected {plan.expected}",
+            details,
+        )
+    result: dict[str, Any] = {
+        **plan.info,
+        **cand.info,
+        "attempts": attempt,
+        "genus_delta": genus,
+        "shells_delta": shells,
+    }
+    if max_deviation is not None:
+        worst, vertex = max_surface_deviation(parent, out.mesh, out.touched)
+        if worst > max_deviation:
+            raise EditRejectedError(
+                f"{name} rejected: vertex {vertex} ends {worst:.4g} from the previous surface, "
+                f"more than --max-deviation {max_deviation:g}; no revision written",
+                {"reason": "deviation_exceeded", "max": worst, "vertex": vertex},
+            )
+        result["max_deviation"] = worst
+    result.update(check_lock(ws, parent, out.mesh, out.touched, out.old_to_new, cand.target))
+    meta = ws.commit(
+        out.mesh,
+        name,
+        {**args, "full_check": full_check},
+        topology_changed=out.topology_changed,
+        ids_remapped=out.ids_remapped,
+        result=result,
+        patch=args,
+        parent_mesh=parent,
+        old_to_new=out.old_to_new,
+        shells=report.shells,
+        validation=inferred_validation(ws, head, report),
+    )
+    return {
+        "revision": meta.rev,
+        "parent": meta.parent,
+        "n_vertices": meta.n_vertices,
+        "n_faces": meta.n_faces,
+        "topology_changed": out.topology_changed,
+        "ids_remapped": out.ids_remapped,
+        **result,
+        "validation": {"scope": report.scope, "seconds": report.stats.get("seconds")},
+        "seconds": round(time.perf_counter() - t0, 2),
+    }
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def _ids(ws: Workspace, name: str, mesh: Mesh) -> IntArray:
+    ids = sel_mod.resolve(ws, name, mesh=mesh).ids
+    if not len(ids):
+        raise UsageError(f"selection {name!r} is empty")
+    return ids
+
+
+def _region(mesh: Mesh, ids: IndexArray, name: str) -> IndexArray:
+    faces = an.inside_faces(mesh, ids)
+    if not len(faces):
+        raise UsageError(
+            f"selection {name!r} contains no whole face (all three corners selected); "
+            "grow it with `meshctl select NAME --expand-rings 1`"
+        )
+    return faces
+
+
+def _grown(mesh: Mesh, faces: IndexArray, rings: int) -> IndexArray:
+    return an.inside_faces(mesh, mesh.ring_expand(np.unique(mesh.faces[faces]), rings))
+
+
+def _fill(
+    faces: IndexArray,
+    *,
+    curvature: bool = True,
+    triangulate_only: bool = False,
+    smooth_rings: int = 0,
+) -> Recipe:
+    """Recipe: delete ``faces`` and patch every opening."""
+
+    def run(p: Mesh) -> Candidate:
+        from . import mr
+
+        mesh, o2n, holes = mr.cut_fill(
+            p,
+            faces,
+            curvature=curvature,
+            triangulate_only=triangulate_only,
+            smooth_rings=smooth_rings,
+        )
+        target = p.ring_expand(np.unique(p.faces[faces]), smooth_rings)
+        return Candidate(mesh, o2n, target, {"cut_faces": len(faces), "holes_filled": holes})
+
+    return run
+
+
+def _fill_ladder(band: IndexArray, mesh: Mesh) -> list[Recipe]:
+    """Smooth patches over a slightly wider cut first, then gentler and wider variants."""
+    return [
+        _fill(_grown(mesh, band, 1), smooth_rings=2),
+        _fill(band, curvature=False),
+        _fill(_grown(mesh, band, 2), smooth_rings=2),
+        _fill(band, triangulate_only=True),
+    ]
+
+
+def _same(genus: int, shells: int) -> bool:
+    return genus == 0 and shells == 0
+
+
+# --------------------------------------------------------------------------- operators
+
+
+def fill_pocket(
+    ws: Workspace, selection: str, grow: int = an.POCKET_GROW, full_check: bool = False
+) -> dict[str, Any]:
+    """Replace a pocket (a disc of surface, e.g. ``find.pockets.N``) by a smooth patch across
+    its rim: closes slits and crevices without changing topology."""
+    if grow < 0:
+        raise UsageError("--grow must be >= 0")
+
+    def build(mesh: Mesh) -> Plan:
+        ids = mesh.ring_expand(_ids(ws, selection, mesh), grow)
+
+        def disc(rings: int) -> IndexArray | None:
+            faces = an.fill_islands(mesh, _region(mesh, mesh.ring_expand(ids, rings), selection))
+            t = an.patch_topology(mesh.faces[faces])
+            return faces if (t["components"], t["euler"], t["loops"]) == (1, 1, 1) else None
+
+        faces = disc(0)
+        if faces is None:
+            t = an.patch_topology(mesh.faces[an.fill_islands(mesh, _region(mesh, ids, selection))])
+            raise EditRejectedError(
+                f"fill-pocket rejected: {selection!r} is not a disc (it has {t['loops']} rims "
+                f"and Euler characteristic {t['euler']}); a pocket that is not a disc usually "
+                "hides a tunnel",
+                {
+                    "reason": "not_a_disc",
+                    "topology": {k: v for k, v in t.items() if k != "_loops"},
+                    "hint": f"meshctl find handles --within {selection}",
+                },
+            )
+        wider = disc(1)
+        # Leave the surroundings alone if possible; else relax 1-2 rings where patch meets rim.
+        recipes = [_fill(faces), _fill(faces, smooth_rings=1), _fill(faces, smooth_rings=2)]
+        if wider is not None:
+            recipes.append(_fill(wider, smooth_rings=2))
+        return Plan(recipes, _same, "no change")
+
+    return run_operator(
+        ws, "fill-pocket", {"selection": selection, "grow": grow}, build, full_check=full_check
+    )
+
+
+def close_handle(
+    ws: Workspace, selection: str, allow_split: bool = False, full_check: bool = False
+) -> dict[str, Any]:
+    """Cut through each handle band in the selection (e.g. ``find.handles.N``) and patch both
+    openings: genus drops by one per band."""
+
+    def build(mesh: Mesh) -> Plan:
+        band = _region(mesh, _ids(ws, selection, mesh), selection)
+        k = len(an.face_clusters(mesh.faces, band))
+        if allow_split:
+
+            def allowed(g: int, s: int) -> bool:
+                return 0 <= s <= k and g == -k + s
+
+            expected = f"genus -{k} (each band that splits its shell: genus +1, shells +1)"
+        else:
+
+            def allowed(g: int, s: int) -> bool:
+                return g == -k and s == 0
+
+            expected = f"genus -{k}, shells unchanged"
+        return Plan(
+            _fill_ladder(band, mesh),
+            allowed,
+            expected,
+            hint="a band that cuts its shell in two needs --allow-split (or use `separate`)",
+            info={"bands": k},
+        )
+
+    return run_operator(
+        ws,
+        "close-handle",
+        {"selection": selection, "allow_split": allow_split},
+        build,
+        full_check=full_check,
+    )
+
+
+def separate(
+    ws: Workspace,
+    seed_a: str,
+    seed_b: str,
+    band: int = 1,
+    metric: str = "dihedral",
+    full_check: bool = False,
+) -> dict[str, Any]:
+    """Split one shell into two: a graph cut between the seed regions finds the cheapest closed
+    cut (along creases), and every contact it crosses is cut out and patched on both sides."""
+    if band < 1:
+        raise UsageError("--band must be >= 1")
+    if metric not in ("dihedral", "curvature"):
+        raise UsageError("--metric must be dihedral or curvature")
+
+    def build(mesh: Mesh) -> Plan:
+        from . import mr
+
+        src = _region(mesh, _ids(ws, seed_a, mesh), seed_a)
+        snk = _region(mesh, _ids(ws, seed_b, mesh), seed_b)
+        if np.intersect1d(src, snk).size:
+            raise UsageError("--seed-a and --seed-b overlap")
+        _, flabel = mesh.shells()
+        if not np.intersect1d(flabel[src], flabel[snk]).size:
+            raise UsageError("the seeds are on different shells already")
+        side = mr.graph_cut(mesh, src, snk, metric)
+        on_a = np.zeros(mesh.n_vertices, dtype=bool)
+        on_b = np.zeros(mesh.n_vertices, dtype=bool)
+        on_a[mesh.faces[side].ravel()] = True
+        on_b[mesh.faces[~side].ravel()] = True
+        cut = np.flatnonzero(on_a & on_b)
+        faces = mesh.faces_touching(mesh.ring_expand(cut, band - 1))
+        contacts = len(an.face_clusters(mesh.faces, faces))
+        return Plan(
+            _fill_ladder(faces, mesh),
+            lambda g, s: s == 1,
+            "one more shell",
+            reason="still_connected",
+            hint="the cut missed a contact: widen --band, try --metric curvature, or move "
+            "the seeds further from the contacts",
+            info={"contacts": contacts, "side_a_faces": int(side.sum())},
+        )
+
+    return run_operator(
+        ws,
+        "separate",
+        {"seed_a": seed_a, "seed_b": seed_b, "band": band, "metric": metric},
+        build,
+        full_check=full_check,
+    )
+
+
+def coarsen(
+    ws: Workspace, selection: str, max_error: float, full_check: bool = False
+) -> dict[str, Any]:
+    """Decimate the selection's faces while staying within ``max_error`` of the surface; the
+    selection's border stays put."""
+    if not max_error > 0:
+        raise UsageError("--max-error must be positive")
+
+    def build(mesh: Mesh) -> Plan:
+        from . import mr
+
+        faces = _region(mesh, _ids(ws, selection, mesh), selection)
+
+        def recipe(error: float) -> Recipe:
+            def run(p: Mesh) -> Candidate:
+                out, o2n = mr.decimate(p, faces, error)
+                return Candidate(out, o2n, np.unique(p.faces[faces]), {"max_error": error})
+
+            return run
+
+        return Plan([recipe(max_error / 2**k) for k in range(3)], _same, "no change")
+
+    return run_operator(
+        ws,
+        "coarsen",
+        {"selection": selection, "max_error": max_error},
+        build,
+        full_check=full_check,
+        max_deviation=max_error,
+    )
+
+
+def remesh(
+    ws: Workspace,
+    selection: str,
+    edge: float,
+    max_deviation: float | None = None,
+    full_check: bool = False,
+) -> dict[str, Any]:
+    """Rebuild the selection's triangles at edge length ``edge`` on the same surface."""
+    if not edge > 0:
+        raise UsageError("--edge must be positive")
+
+    def build(mesh: Mesh) -> Plan:
+        from . import mr
+
+        faces = _region(mesh, _ids(ws, selection, mesh), selection)
+
+        def run(p: Mesh) -> Candidate:
+            out, o2n = mr.remesh(p, faces, edge)
+            return Candidate(out, o2n, np.unique(p.faces[faces]))
+
+        return Plan([run], _same, "no change")
+
+    return run_operator(
+        ws,
+        "remesh",
+        {"selection": selection, "edge": edge},
+        build,
+        full_check=full_check,
+        max_deviation=max_deviation,
+    )
+
+
+def smooth(
+    ws: Workspace,
+    selection: str,
+    iterations: int = 5,
+    force: float = 0.3,
+    max_deviation: float | None = None,
+    full_check: bool = False,
+) -> dict[str, Any]:
+    """Volume-preserving relaxation of the selection's interior (its border stays put)."""
+    if iterations < 1 or not 0 < force <= 1:
+        raise UsageError("--iterations must be >= 1 and --force in (0, 1]")
+
+    def build(mesh: Mesh) -> Plan:
+        from . import mr
+
+        ids = _ids(ws, selection, mesh)
+        faces = _region(mesh, ids, selection)
+        outside = np.ones(mesh.n_faces, dtype=bool)
+        outside[faces] = False
+        border = np.unique(mesh.faces[outside])
+        interior = np.setdiff1d(ids, border)
+        if not len(interior):
+            raise UsageError(f"selection {selection!r} has no interior vertices to smooth")
+
+        def run(p: Mesh) -> Candidate:
+            return Candidate(
+                mr.relax(p, interior, iterations, force),
+                None,
+                interior,
+                {"smoothed": len(interior)},
+            )
+
+        return Plan([run], _same, "no change")
+
+    return run_operator(
+        ws,
+        "smooth",
+        {"selection": selection, "iterations": iterations, "force": force},
+        build,
+        full_check=full_check,
+        max_deviation=max_deviation,
+    )

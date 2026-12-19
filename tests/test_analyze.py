@@ -2,34 +2,14 @@
 
 from __future__ import annotations
 
-import numpy as np
 import trimesh
-from conftest import icosphere, torus
+from conftest import icosphere, slit_sphere, torus
 
 
 def _moved(mesh: trimesh.Trimesh, dx: float) -> trimesh.Trimesh:
     out = mesh.copy()
     out.apply_translation([dx, 0, 0])
     return out
-
-
-def _slit_sphere() -> trimesh.Trimesh:
-    """A sphere with a 0.6 mm slit cut 4 mm deep into its top (MeshLib boolean)."""
-    import meshlib.mrmeshpy as mm
-
-    from meshctl.core import mr
-    from meshctl.core.mesh import Mesh, to_float32_grid
-
-    def conv(t: trimesh.Trimesh) -> mm.Mesh:
-        return mr.to_mr(Mesh(to_float32_grid(t.vertices), np.asarray(t.faces)))
-
-    blade = trimesh.creation.box(extents=[0.6, 12, 8])
-    blade.apply_translation([0, 0, 10])
-    for _ in range(5):
-        blade = blade.subdivide()
-    res = mm.boolean(conv(icosphere(10.0, 4)), conv(blade), mm.BooleanOperation.DifferenceAB)
-    out, _ = mr.from_mr(res.mesh, 0)
-    return trimesh.Trimesh(out.vertices, out.faces, process=False)
 
 
 def test_find_handles_on_torus_sphere_and_two_tori(cli, stl) -> None:
@@ -54,7 +34,7 @@ def test_find_handles_on_torus_sphere_and_two_tori(cli, stl) -> None:
 
 
 def test_find_pockets_locates_the_slit_as_a_disc(cli, stl) -> None:
-    cli("init", stl(_slit_sphere()))
+    cli("init", stl(slit_sphere()))
     code, out = cli("find", "pockets", "--width", "1.0")
     assert code == 0 and out["count"] == 1, out
     top = out["items"][0]

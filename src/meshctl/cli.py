@@ -37,6 +37,14 @@ OutOpt = Annotated[Path | None, typer.Option("--output", "-o", help="Output PNG 
 FileOpt = Annotated[Path | None, typer.Option("--file", "-f", help="JSON patch file.")]
 StdinOpt = Annotated[bool, typer.Option("--stdin", help="Read the JSON patch from stdin.")]
 FullOpt = Annotated[bool, typer.Option("--full-check", help="Validate the whole mesh.")]
+AllowOpt = Annotated[
+    str | None,
+    typer.Option(help="With the lock on: vertices of this selection may leave the reference."),
+]
+SelOpt = Annotated[str, typer.Option("--selection", "-s", help="Region: a selection name.")]
+MaxDevOpt = Annotated[
+    float | None, typer.Option(help="Reject if any changed vertex ends farther from the surface.")
+]
 ClipOpt = Annotated[
     float | None,
     typer.Option(help="Show only faces within this distance of the focus point (cutaway)."),
@@ -544,9 +552,15 @@ def query(
 
 
 def _edit(
-    kind: str, ctx: typer.Context, file: Path | None, stdin: bool, full_check: bool, json_out: bool
+    kind: str,
+    ctx: typer.Context,
+    file: Path | None,
+    stdin: bool,
+    full_check: bool,
+    json_out: bool,
+    allow: str | None,
 ) -> None:
-    emit(api.edit(_ws(ctx), kind, _read_patch(file, stdin), full_check), json_out)
+    emit(api.edit(_ws(ctx), kind, _read_patch(file, stdin), full_check, allow), json_out)
 
 
 @app.command()
@@ -556,10 +570,11 @@ def move(
     file: FileOpt = None,
     stdin: StdinOpt = False,
     full_check: FullOpt = False,
+    allow: AllowOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Batch vertex moves: [{"id": 12, "dx": 0.1, "dy": 0, "dz": 0} | {"id": 12, "x", "y", "z"}]."""
-    _edit("move", ctx, file, stdin, full_check, json_out)
+    _edit("move", ctx, file, stdin, full_check, json_out, allow)
 
 
 @app.command("split-edge")
@@ -569,10 +584,11 @@ def split_edge(
     file: FileOpt = None,
     stdin: StdinOpt = False,
     full_check: FullOpt = False,
+    allow: AllowOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Batch edge splits: [{"v1": 12, "v2": 15, "t": 0.5} | {"v1", "v2", "pos": [x, y, z]}]."""
-    _edit("split-edge", ctx, file, stdin, full_check, json_out)
+    _edit("split-edge", ctx, file, stdin, full_check, json_out, allow)
 
 
 @app.command("collapse-edge")
@@ -582,10 +598,11 @@ def collapse_edge(
     file: FileOpt = None,
     stdin: StdinOpt = False,
     full_check: FullOpt = False,
+    allow: AllowOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Batch edge collapses: [{"v1": 12, "v2": 15, "keep": "midpoint" | "v1" | "v2"} | {"pos"}]."""
-    _edit("collapse-edge", ctx, file, stdin, full_check, json_out)
+    _edit("collapse-edge", ctx, file, stdin, full_check, json_out, allow)
 
 
 @app.command("flip-edge")
@@ -595,10 +612,11 @@ def flip_edge(
     file: FileOpt = None,
     stdin: StdinOpt = False,
     full_check: FullOpt = False,
+    allow: AllowOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Batch edge flips: [{"v1": 12, "v2": 15}]."""
-    _edit("flip-edge", ctx, file, stdin, full_check, json_out)
+    _edit("flip-edge", ctx, file, stdin, full_check, json_out, allow)
 
 
 @app.command("cap-band")
@@ -608,11 +626,12 @@ def cap_band(
     file: FileOpt = None,
     stdin: StdinOpt = False,
     full_check: FullOpt = False,
+    allow: AllowOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Remove a handle: [{"vertices": [ids]}]; the ring of faces on those vertices is cut out
     and both openings are capped (plugs a tunnel or cuts a pillar)."""
-    _edit("cap-band", ctx, file, stdin, full_check, json_out)
+    _edit("cap-band", ctx, file, stdin, full_check, json_out, allow)
 
 
 @app.command("delete-shell")
@@ -622,11 +641,12 @@ def delete_shell(
     file: FileOpt = None,
     stdin: StdinOpt = False,
     full_check: FullOpt = False,
+    allow: AllowOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Delete whole shells: [{"vertex": id}] removes the shell containing each vertex
     (debris, or a piece cut off by cap-band). IDs compact like a collapse."""
-    _edit("delete-shell", ctx, file, stdin, full_check, json_out)
+    _edit("delete-shell", ctx, file, stdin, full_check, json_out, allow)
 
 
 def _numbers(text: str | None) -> list[float] | None:
@@ -747,3 +767,115 @@ def report(
     """Overview of the head in one call: validity, size, shells, handles, pockets, thin area,
     creases, triangle quality and (with --reference) deviation. Cached per revision."""
     emit(api.report(_ws(ctx), reference), json_out)
+
+
+@app.command("fill-pocket")
+@handled
+def fill_pocket(
+    ctx: typer.Context,
+    selection: SelOpt,
+    grow: Annotated[int, typer.Option(help="Grow the region by K rings first (to its mouth).")] = 1,
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Close a pocket (find.pockets.N): replace that disc of surface by a smooth patch across
+    its rim. Topology is unchanged; rejected with not_a_disc if the region hides a tunnel."""
+    emit(api.fill_pocket(_ws(ctx), selection, grow, full_check), json_out)
+
+
+@app.command("close-handle")
+@handled
+def close_handle(
+    ctx: typer.Context,
+    selection: SelOpt,
+    allow_split: Annotated[
+        bool, typer.Option(help="Accept bands that cut their shell in two.")
+    ] = False,
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Close each handle band in the selection (find.handles.N): cut it out and patch both
+    openings smoothly. Genus drops by one per band."""
+    emit(api.close_handle(_ws(ctx), selection, allow_split, full_check), json_out)
+
+
+@app.command()
+@handled
+def separate(
+    ctx: typer.Context,
+    seed_a: Annotated[str, typer.Option(help="Selection on the first part.")],
+    seed_b: Annotated[str, typer.Option(help="Selection on the second part.")],
+    band: Annotated[int, typer.Option(help="Rings of faces cut out along the cut.")] = 1,
+    metric: Annotated[str, typer.Option(help="Cut along: dihedral | curvature.")] = "dihedral",
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Split one shell in two (e.g. mandible from cranium): a graph cut between the seeds
+    finds the cheapest cut along creases, every contact on it is cut and patched."""
+    emit(api.separate(_ws(ctx), seed_a, seed_b, band, metric, full_check), json_out)
+
+
+@app.command()
+@handled
+def coarsen(
+    ctx: typer.Context,
+    selection: SelOpt,
+    max_error: Annotated[float, typer.Option(help="Largest allowed surface deviation.")],
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Decimate the selection within --max-error of the surface (its border stays put)."""
+    emit(api.coarsen(_ws(ctx), selection, max_error, full_check), json_out)
+
+
+@app.command()
+@handled
+def remesh(
+    ctx: typer.Context,
+    selection: SelOpt,
+    edge: Annotated[float, typer.Option(help="Target edge length.")],
+    max_deviation: MaxDevOpt = None,
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Rebuild the selection's triangles at a uniform edge length on the same surface."""
+    emit(api.remesh(_ws(ctx), selection, edge, max_deviation, full_check), json_out)
+
+
+@app.command()
+@handled
+def smooth(
+    ctx: typer.Context,
+    selection: SelOpt,
+    iterations: Annotated[int, typer.Option(help="Relaxation passes.")] = 5,
+    force: Annotated[float, typer.Option(help="Step per pass, 0..1.")] = 0.3,
+    max_deviation: MaxDevOpt = None,
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Volume-preserving smoothing of the selection's interior (its border stays put)."""
+    emit(api.smooth(_ws(ctx), selection, iterations, force, max_deviation, full_check), json_out)
+
+
+@app.command()
+@handled
+def lock(
+    ctx: typer.Context,
+    max_deviation: Annotated[
+        float | None,
+        typer.Option(
+            help="Turn the lock on: no vertex outside an edit's region may end "
+            "farther than this from the reference surface."
+        ),
+    ] = None,
+    reference: Annotated[
+        int | None, typer.Option(help="Reference revision (default: head).")
+    ] = None,
+    protect: Annotated[
+        list[str] | None, typer.Option(help="Selection whose vertices may not move (repeat).")
+    ] = None,
+    off: Annotated[bool, typer.Option("--off", help="Turn the lock off.")] = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Show, set or clear the anatomy lock that every edit and operator must respect."""
+    emit(api.lock(_ws(ctx), max_deviation, reference, protect, off), json_out)

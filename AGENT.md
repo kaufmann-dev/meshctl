@@ -27,8 +27,9 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
    - `meshctl query NAME --with-edges --json`: exact coordinates, normals and 1-ring
      neighbour IDs (every `v1`-`v2` pair there is an edge you can split, collapse or flip).
    - `meshctl slice --axis x --selection NAME --extent 20`: exact 2D profile (pickable).
-8. Edit with `move`, `split-edge`, `collapse-edge`, `flip-edge`, `cap-band` or `delete-shell`
-   (below); move the whole mesh with `transform`.
+8. Repair with an operator (`fill-pocket`, `close-handle`, `separate`, `coarsen`, `remesh`,
+   `smooth`; below) or edit with `move`, `split-edge`, `collapse-edge`, `flip-edge`, `cap-band`
+   or `delete-shell`; move the whole mesh with `transform`.
 9. Check: `meshctl render --mode diff --view orbit --selection NAME` (red = moved outward,
    blue = inward vs the parent revision; `--against REV` to compare with another) and
    `meshctl diff A B --json`.
@@ -50,7 +51,8 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
 | `creases` | Chains of edges whose faces meet sharply, longest first           | `edges`, `length`, `max_angle`                                         | `--angle` (60)           |
 
 Every item also has `centroid`, `bbox`, `faces` and, except shells, `selection` and `vertices`.
-A pocket that is not a `disc` usually hides a tunnel: its `next` is
+A pocket's `area`, `depth`, `rim_length` and `disc` describe the region `fill-pocket` replaces
+(the pocket grown by one ring). One that is not a `disc` usually hides a tunnel: its `next` is
 `find handles --within find.pockets.N`.
 
 ## Conventions
@@ -101,15 +103,45 @@ for vid, x, y, z, nx, ny, nz in q["rows"]:
 print(json.dumps(moves))' | meshctl move --stdin --json
 ```
 
-### Closing a hole
+## Operators
 
-- `move` can reshape but never change topology. It closes a dead-end pocket by flattening the
-  pocket's faces onto a smooth membrane spanning its rim, but only if that patch is a disc.
-- A hole you can see through, or one that wraps around a pillar, is a handle. First cut it with
-  `cap-band`, using a thin ring of faces across the tunnel or around the pillar (e.g. vertices
-  from a thin `--box` slab), then fill the pockets that are left.
-- Very fine triangles squeezed onto a small membrane fall below float32 resolution
-  (`degenerate_faces`). Coarsen the pocket first with `collapse-edge` batches.
+Operators run a whole repair as one revision: `--selection NAME` names the region (usually a
+`find.KIND.N` item). Each tries gentle recipes first and wider ones if the gate rejects them
+(`attempts` in the result), then checks the expected topology change and the lock.
+
+| Command                                      | Does                                                                                 | Expects            |
+| -------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------ |
+| `fill-pocket -s S [--grow 1]`                | Replaces a disc of surface by a smooth patch across its rim (closes slits, crevices) | no topology change |
+| `close-handle -s S [--allow-split]`          | Cuts each handle band out and patches both openings                                  | genus −1 per band  |
+| `separate --seed-a A --seed-b B [--band 1]`  | Graph cut between two seed selections along creases; cuts and patches every contact  | one more shell     |
+| `coarsen -s S --max-error E`                 | Decimates within E of the surface; border fixed                                      | no topology change |
+| `remesh -s S --edge L [--max-deviation D]`   | Rebuilds triangles at edge length L on the same surface                              | no topology change |
+| `smooth -s S [--iterations 5] [--force 0.3]` | Volume-preserving relaxation of the interior; border fixed; IDs kept                 | no topology change |
+
+Patches may relax one or two rings of the surrounding surface where they meet it. Check every
+result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
+
+### Recipes
+
+- **Hole in a tooth or bone (dead end)**: `find pockets --sphere X Y Z R` → `fill-pocket -s
+  find.pockets.1`. A pocket that is not a `disc` hides a tunnel: `find handles --within
+  find.pockets.N`, `close-handle` each band, then `find pockets` again.
+- **Hole through a thin plate (see-through)**: it is a handle: `find handles --sphere ...` →
+  `close-handle -s find.handles.N` (one patch on each side of the plate).
+- **Separate the mandible**: `select jaw --sphere <on the mandible body> 3`, `select skull
+  --sphere <on the cranium> 3`, `separate --seed-a jaw --seed-b skull`. `contacts` reports how
+  many tooth contacts were cut; `still_connected` means one was missed (widen `--band`).
+- **Debris**: `find shells` → the `next` command (`delete-shell`).
+- Atomic edits remain for fine control: `move` reshapes without changing topology;
+  `cap-band` removes a handle through a ring of faces you choose.
+
+## The lock
+
+`meshctl lock --max-deviation D [--reference REV] [--protect SEL ...]` makes every later edit
+and operator keep vertices outside its region within D of the reference surface (default: the
+head when locking) and never move protected vertices. An operator's region is its selection
+(plus relaxed rings); an atomic edit has none unless given `--allow SEL`. `meshctl lock` shows
+it, `--off` clears it, and `transform` refuses while it is on. Lock before repairing anatomy.
 
 ## When an edit is rejected
 
@@ -125,8 +157,10 @@ Exit code `3` with `{"ok": false, "error": {...}}` and no new revision. Read:
 
 Reason codes: `not_an_edge`, `link_condition`, `edge_exists`, `inverted`, `degenerate`,
 `unknown_vertex`, `removed_vertex`, `duplicate_vertex`, `nonmanifold_edge`, for `cap-band`
-`not_an_annulus`, `band_too_thin`, `cap_not_simple`, for `delete-shell` `last_shell` and for
-`transform` `not_rigid`.
+`not_an_annulus`, `band_too_thin`, `cap_not_simple`, for `delete-shell` `last_shell`, for
+`transform` `not_rigid`, for operators `invalid_result` (every recipe failed the gate; see
+`attempts`), `unexpected_topology`, `not_a_disc`, `still_connected`, and from the lock or
+`--max-deviation` `deviation_exceeded` and `protected_vertex`.
 
 How to recover:
 
@@ -140,6 +174,11 @@ How to recover:
 - **`not_an_annulus` / `band_too_thin` / `cap_not_simple` on `cap-band`**: the listed vertices
   must carry a single ring of faces at least two faces wide whose loops are close to planar;
   adjust the slab's position, thickness or direction.
+- **`deviation_exceeded`**: the edit moves vertices outside its region too far; edit less, or
+  name the region with `--allow SEL` (atomic edits). **`protected_vertex`**: leave that
+  selection alone or change the lock.
+- **`invalid_result` on an operator**: the patch meets nearby surface; grow or shrink the
+  selection (`select NAME --expand-rings 1`) or split the region.
 - Exit code `2` means the JSON or arguments are malformed (message names the item and field);
   exit code `1` with `stale_selection` (an `--ids` selection on another branch) means run
   `meshctl select NAME --rerun`.

@@ -79,6 +79,9 @@ Add `--json` to any command for compact JSON on stdout (`{"ok": true, ...}` or
 | `cap-band`                                              | Remove a handle: cut out a ring of faces and cap both openings (plugs a tunnel, cuts a pillar)   |
 | `delete-shell`                                          | Delete whole shells (debris) via a JSON batch `[{"vertex": id}]`                                 |
 | `transform`                                             | Whole-mesh `--translate`, `--rotate AXIS DEG`, `--matrix` and/or `--scale` (no reflections)      |
+| `fill-pocket`, `close-handle`, `separate`               | Repair operators: close a slit, close a tunnel, split a shell in two (e.g. the mandible)         |
+| `coarsen`, `remesh`, `smooth`                           | Region operators on a selection: decimate, rebuild triangles, relax                              |
+| `lock`                                                  | Keep every later edit within a deviation of a reference revision; protect selections             |
 | `export <out.stl>`                                      | Write binary STL (`--ascii` optional); validates fully unless the revision is known valid        |
 
 Run `meshctl <command> --help` for every option. Edit formats and the recommended loop are in

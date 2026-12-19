@@ -45,6 +45,14 @@ def now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
+class Lock(BaseModel):
+    """Anatomy lock: how far edits may take the surface from a reference revision."""
+
+    max_deviation: float
+    reference: int
+    protect: list[str] = Field(default_factory=list)
+
+
 class Config(BaseModel):
     """Workspace-wide settings."""
 
@@ -52,6 +60,7 @@ class Config(BaseModel):
     source: str
     units: str = "mm"
     created: str
+    lock: Lock | None = None
 
 
 class State(BaseModel):
@@ -170,6 +179,10 @@ class Workspace:
     def config(self) -> Config:
         """Workspace settings."""
         return Config.model_validate_json((self.root / "config.json").read_text())
+
+    def save_config(self, config: Config) -> None:
+        """Persist workspace settings."""
+        _write_json(self.root / "config.json", config.model_dump())
 
     def state(self) -> State:
         """Current history pointer."""
