@@ -37,11 +37,14 @@ from .mesh import FloatArray, IndexArray, IntArray, Mesh, to_float32_grid
 MAX_VOXELS = 40_000_000  # per zone; coarser voxels beyond this
 MARKER_DEPTHS = (0.5, 1.5, 3.0)  # seed vertices pushed inward by these many voxels
 QUALITY_PASSES = 3  # needle-removing passes over the cut faces
+SEAM_FLIP_ANGLE = 10.0  # degrees a seam flip may turn a face
 REPAIR_ROUNDS = 4  # local reworks of cut faces that fold after rounding
 BASIN_SHARE = 0.9  # share of a basin's markers one part needs to claim the whole basin
 GROW_ROUNDS = 2  # times a zone grows when its contact reaches the zone's walls
 LOOSE_LIMIT = 50  # loose pieces above this many gap**3 are refused, not dropped
 CHIP_ROUNDS = 2  # times loose chips are given to the other part and their zones re-cut
+ISLAND_ROUNDS = 4  # passes folding islands of the surface cut (islands within islands)
+FIN_GAPS = 2.5  # a part's fins thinner than twice this many gaps go to the other part
 
 
 @dataclass
@@ -64,6 +67,35 @@ def cut_vertices(mesh: Mesh, side: np.ndarray) -> IntArray:
     a[mesh.faces[side].ravel()] = True
     b[mesh.faces[~side].ravel()] = True
     return np.flatnonzero(a & b)
+
+
+def fold_islands(
+    mesh: Mesh, side: np.ndarray, source: IndexArray, sink: IndexArray
+) -> tuple[np.ndarray, int]:
+    """``side`` with every patch that is not its side's main patch (the one holding most of
+    that side's seed faces) handed to the other side, and the number of patches handed over.
+
+    The cut honours every seed face, so a seed that strays onto the other part (a box that
+    reaches past a joint space) comes back as a small island of the cut; labelled as its seed
+    says, it would flood a wafer or a peg of that part into the other one."""
+    side = side.copy()
+    folded = 0
+    for _ in range(ISLAND_ROUNDS):
+        moved = False
+        for value, seeds in ((True, source), (False, sink)):
+            patches = an.face_clusters(mesh.faces, np.flatnonzero(side == value))
+            if len(patches) < 2:
+                continue
+            held = [np.isin(p, seeds).sum() for p in patches]
+            main = int(np.argmax(held))
+            for i, p in enumerate(patches):
+                if i != main:
+                    side[p] = not value
+                    folded += 1
+                    moved = True
+        if not moved:
+            break
+    return side, folded
 
 
 def zones(mesh: Mesh, side: np.ndarray, margin: float) -> list[Zone]:
@@ -360,8 +392,10 @@ def label_zone(
     depth[~solid] = 0
     markers = _basin_markers(depth, markers)
     part = watershed(-depth, markers.astype(np.int32), mask=solid).astype(np.int8)
-    # flooding can run a finger of one part along a ridge of depth into the other
-    _drop_thin(part, gap / voxel + 0.5)
+    # flooding can run a finger of one part along a ridge of depth into the other, and a few
+    # stray markers on a flat face grow a wafer straight inward: the slab would cut both of
+    # its sides and leave a fragile sheet of bone between two slots
+    _drop_thin(part, FIN_GAPS * gap / voxel)
     _join_strays(part)
     return ZoneCut(zone, voxel, solid, part, {"voxel": round(voxel, 4), "voxels": int(solid.size)})
 
@@ -484,8 +518,10 @@ def cut_apart(
     on_b[mesh.faces[~side].ravel()] = True
     labels[far & on_a & ~on_b] = 1
     labels[far & on_b & ~on_a] = 2
-    labels[seed_a] = 1
-    labels[seed_b] = 2
+    # a seed wins where its vertex is on its side (seeds folded into the other side as
+    # islands of the cut are a box reaching too far)
+    labels[seed_a[on_a[seed_a]]] = 1
+    labels[seed_b[on_b[seed_b]]] = 2
 
     ref = mr.to_mr(mesh)
     normals = mesh.vertex_normals()
@@ -579,6 +615,11 @@ def finish(
         for _ in range(QUALITY_PASSES):
             mr.collapse_needles(work, cut_faces()[2], max_error)
             mr.delaunay_flips(work, cut_faces()[2], max_error)
+        # needles along the seam lean on an original edge: flip across it, gently, since the
+        # opposite wall of the cut is only a gap away
+        for _ in range(QUALITY_PASSES):
+            seam = mr.grow_faces(work, cut_faces()[2], 1)
+            mr.delaunay_flips(work, seam, max_error, max_angle=SEAM_FLIP_ANGLE)
     # Rounding to float32 can fold a sliver where a slab met the surface: rework only the cut
     # faces around each failure, more coarsely each round, until the cut surface is clean.
     repaired = 0

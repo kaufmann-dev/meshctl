@@ -95,6 +95,18 @@ def test_separate_splits_parts_fused_over_an_area(cli, stl) -> None:
     assert slivers["count"] == 0, slivers["items"][:3]
 
 
+def test_separate_ignores_a_stray_strip_of_seed_on_the_other_part(cli, stl) -> None:
+    """A narrow strip of seed A on B's flat face would flood a wafer of A straight into B,
+    cut on both sides: the wafer goes to B and the block still splits in two."""
+    cli("init", stl(cube(10.0, 4)))
+    cli("select", "a", "--box", "-6", "-6", "-6", "-3", "6", "6")
+    cli("select", "a", "--mode", "add", "--box", "1.5", "-3", "4.9", "2.5", "3", "5.1")
+    cli("select", "b", "--box", "3", "-6", "-6", "6", "6", "6")
+    code, out = cli("separate", "--seed-a", "a", "--seed-b", "b", "--gap", "0.3", "--voxel", "0.1")
+    assert code == 0 and out["shells_delta"] == 1, out
+    assert cli("find", "thin", "--min", "0.8")[1]["count"] == 0
+
+
 def test_separate_cuts_bridges_only(cli, stl, tmp_path) -> None:
     """Two blocks 0.2 apart joined by one rod: the rod is cut, the facing sides (closer than
     the 0.3 gap but not joined) keep every vertex."""

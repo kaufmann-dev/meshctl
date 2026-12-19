@@ -372,7 +372,7 @@ def separate(
         _, flabel = mesh.shells()
         if not np.intersect1d(flabel[src], flabel[snk]).size:
             raise UsageError("the seeds are on different shells already")
-        side = mr.graph_cut(mesh, src, snk)
+        side, islands = contacts.fold_islands(mesh, mr.graph_cut(mesh, src, snk), src, snk)
         found = contacts.zones(mesh, side, margin)
         in_zone = np.zeros(mesh.n_vertices, dtype=bool)
         for z in found:
@@ -386,7 +386,7 @@ def separate(
                 if not cache:  # voxelizing and cutting is the slow part: once per call
                     cache.append(contacts.cut_apart(p, side, a, b, found, gap, step, margin))
                 out, o2n, info = contacts.finish(p, cache[0], a, b, max_error, step)
-                return Candidate(out, o2n, target, info)
+                return Candidate(out, o2n, target, {"seed_islands": islands, **info})
 
             return run
 

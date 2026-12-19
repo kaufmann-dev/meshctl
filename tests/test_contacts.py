@@ -131,3 +131,22 @@ def test_slab_swallows_a_membrane_left_against_a_pocket() -> None:
     inside = mr.signed_distances(slab, probe) < 0
     # the membrane between slab and pocket is cut away with the slab; bone beyond stays
     assert inside.tolist() == [True, True, False]
+
+
+def test_fold_islands_hands_a_stray_seed_patch_to_the_part_around_it() -> None:
+    import trimesh
+
+    from meshctl.core.mesh import Mesh
+
+    ball = trimesh.creation.icosphere(subdivisions=3, radius=10.0)
+    mesh = Mesh(np.asarray(ball.vertices), np.asarray(ball.faces))
+    x = mesh.vertices[mesh.faces].mean(axis=1)[:, 0]
+    source = np.flatnonzero(x < -5)
+    stray = int(np.argmax(x))  # a seed face that reached onto the other part
+    source = np.append(source, stray)
+    sink = np.flatnonzero((x > 5) & (np.arange(len(x)) != stray))
+    side = x < 0
+    side[stray] = True  # the cut honours the stray seed as an island
+    folded, n = contacts.fold_islands(mesh, side, source, sink)
+    assert n == 1 and not folded[stray]
+    assert (folded == (x < 0)).all()

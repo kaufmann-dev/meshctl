@@ -236,11 +236,16 @@ def collapse_needles(m: mm.Mesh, faces: IndexArray, max_error: float) -> None:
     mm.decimateMesh(m, s)
 
 
-def delaunay_flips(m: mm.Mesh, faces: IndexArray, max_error: float) -> int:
+def delaunay_flips(
+    m: mm.Mesh, faces: IndexArray, max_error: float, max_angle: float | None = None
+) -> int:
     """Flip edges inside ``faces`` of ``m`` toward Delaunay, each flip moving the surface at
-    most ``max_error``; returns the number of flips."""
+    most ``max_error`` (and turning a face by at most ``max_angle`` degrees, if given);
+    returns the number of flips."""
     d = mm.DeloneSettings()
     d.maxDeviationAfterFlip = float(max_error)
+    if max_angle is not None:
+        d.maxAngleChange = float(np.radians(max_angle))
     d.region = face_bits(faces, int(m.topology.faceSize()))
     return int(mm.makeDeloneEdgeFlips(m, d, 1))
 

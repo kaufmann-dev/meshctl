@@ -148,7 +148,9 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
   shortest surface cut runs through the neck or over the fossa: seed both walls of what is
   left of the joint space, `select jaw --mode add --box <around it> --facing 0 0 1 60` (its
   floor) and `select skull --mode add --box <around it> --facing 0 0 -1 60` (its roof), plus
-  `select skull --box <the vault>`. Keep every box off bone of the other part.
+  `select skull --box <the vault>`. Keep every box off bone of the other part: seed vertices
+  the surface cut can only keep as small islands inside the other part are ignored and
+  counted in `seed_islands`.
   `separate --seed-a jaw --seed-b skull` voxelizes a `--margin` (4) box around each contact,
   splits the bone at its narrowest bridges and cuts them with `--gap` (0.2) clearance
   (`--voxel`, default gap / 3); surfaces that are only close are not touched. A box whose
