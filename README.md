@@ -81,7 +81,7 @@ Add `--json` to any command for compact JSON on stdout (`{"ok": true, ...}` or
 | `delete-shell`                                          | Delete whole shells (debris) via a JSON batch `[{"vertex": id}]`                                                              |
 | `transform`                                             | Whole-mesh `--translate`, `--rotate AXIS DEG`, `--matrix` and/or `--scale` (no reflections), or `--frankfort`                 |
 | `fill-pocket`, `close-handle`, `separate`               | Repair operators: close a slit, close a tunnel, cut two fused parts apart (e.g. the mandible)                                 |
-| `coarsen`, `remesh`, `smooth`                           | Region operators on a selection: decimate, rebuild triangles, relax                                                           |
+| `coarsen`, `tidy`, `remesh`, `smooth`                   | Region operators on a selection: decimate, remove needles, rebuild triangles, relax                                           |
 | `lock`                                                  | Keep every later edit within a deviation of a reference revision; protect selections                                          |
 | `export <out.stl\|.ply\|.obj\|.3mf>`                    | Write the file labelled with revision and units (`--ascii` STL, `--lod E` decimated copy); validates fully unless known valid |
 | `landmark set\|list\|rm\|export`, `measure`             | Anatomical landmarks (snapped, follow edits), craniometric distances, 3D Slicer `.mrk.json` export                            |

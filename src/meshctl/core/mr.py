@@ -124,6 +124,21 @@ def decimate(mesh: Mesh, faces: IndexArray, max_error: float) -> tuple[Mesh, Int
     return from_mr(m, mesh.n_vertices)
 
 
+def tidy(
+    mesh: Mesh, faces: IndexArray, max_error: float, max_angle: float | None, passes: int
+) -> tuple[Mesh, IntArray]:
+    """Rid ``faces`` of needles: collapse needle triangles and tiny edges, then flip edges
+    toward Delaunay, ``passes`` times, the surface moving at most ``max_error``; the
+    region's border stays put."""
+    m = to_mr(mesh)
+    faces = np.asarray(faces, dtype=np.int64)
+    for _ in range(passes):
+        collapse_needles(m, faces, max_error, pack=False)
+        faces = faces[mask(m.topology.getValidFaces(), mesh.n_faces)[faces]]
+        delaunay_flips(m, faces, max_error, max_angle)
+    return from_mr(m, mesh.n_vertices)
+
+
 def remesh(mesh: Mesh, faces: IndexArray, edge: float) -> tuple[Mesh, IntArray]:
     """Rebuild the triangles inside ``faces`` at edge length ``edge``, projected back onto
     the original surface."""
@@ -221,9 +236,10 @@ def decimate_faces(m: mm.Mesh, faces: IndexArray, max_error: float) -> None:
     mm.decimateMesh(m, s)
 
 
-def collapse_needles(m: mm.Mesh, faces: IndexArray, max_error: float) -> None:
+def collapse_needles(m: mm.Mesh, faces: IndexArray, max_error: float, pack: bool = True) -> None:
     """Collapse needle triangles and tiny edges inside ``faces`` of ``m`` in place, within
-    ``max_error`` of the surface; the region's border stays put."""
+    ``max_error`` of the surface; the region's border stays put. Without ``pack`` the
+    surviving faces keep their IDs."""
     s = mm.DecimateSettings()
     s.strategy = mm.DecimateStrategy.MinimizeError
     s.maxError = float(max_error)
@@ -232,7 +248,7 @@ def collapse_needles(m: mm.Mesh, faces: IndexArray, max_error: float) -> None:
     s.maxTriangleAspectRatio = 10.0
     s.tinyEdgeLength = float(max_error) / 4
     s.optimizeVertexPos = True
-    s.packMesh = True
+    s.packMesh = pack
     mm.decimateMesh(m, s)
 
 

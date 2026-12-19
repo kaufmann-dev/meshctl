@@ -31,8 +31,8 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
    - `meshctl query NAME --with-edges --json`: exact coordinates, normals and 1-ring
      neighbour IDs (every `v1`-`v2` pair there is an edge you can split, collapse or flip).
    - `meshctl slice --axis x --selection NAME --extent 20`: exact 2D profile (pickable).
-8. Repair with an operator (`fill-pocket`, `close-handle`, `separate`, `coarsen`, `remesh`,
-   `smooth`; below) or edit with `move`, `split-edge`, `collapse-edge`, `flip-edge`, `cap-band`
+8. Repair with an operator (`fill-pocket`, `close-handle`, `separate`, `coarsen`, `tidy`,
+   `remesh`, `smooth`; below) or edit with `move`, `split-edge`, `collapse-edge`, `flip-edge`, `cap-band`
    or `delete-shell`; move the whole mesh with `transform`.
 9. Check: `meshctl render --auto --target X Y Z --compare REV` shows REV (left) and the result
    (right) from the same camera in one image (`pick` maps to the right one), or
@@ -118,14 +118,15 @@ Operators run a whole repair as one revision: `--selection NAME` names the regio
 `find.KIND.N` item). Each tries gentle recipes first and wider ones if the gate rejects them
 (`attempts` in the result), then checks the expected topology change and the lock.
 
-| Command                                      | Does                                                                                 | Expects            |
-| -------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------ |
-| `fill-pocket -s S [--grow 1]`                | Replaces a disc of surface by a smooth patch across its rim (closes slits, crevices) | no topology change |
-| `close-handle -s S [--allow-split]`          | Cuts each handle band out and patches both openings                                  | genus −1 per band  |
-| `separate --seed-a A --seed-b B [--gap 0.2]` | Cuts every contact between two parts through the solid, also fused ones, leaving gap | one more shell     |
-| `coarsen -s S --max-error E`                 | Decimates within E of the surface; border fixed                                      | no topology change |
-| `remesh -s S --edge L [--max-deviation D]`   | Rebuilds triangles at edge length L on the same surface                              | no topology change |
-| `smooth -s S [--iterations 5] [--force 0.3]` | Volume-preserving relaxation of the interior; border fixed; IDs kept                 | no topology change |
+| Command                                      | Does                                                                                                                        | Expects            |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| `fill-pocket -s S [--grow 1]`                | Replaces a disc of surface by a smooth patch across its rim (closes slits, crevices)                                        | no topology change |
+| `close-handle -s S [--allow-split]`          | Cuts each handle band out and patches both openings                                                                         | genus −1 per band  |
+| `separate --seed-a A --seed-b B [--gap 0.2]` | Cuts every contact between two parts through the solid, also fused ones, leaving gap                                        | one more shell     |
+| `coarsen -s S --max-error E`                 | Decimates within E of the surface; border fixed                                                                             | no topology change |
+| `tidy -s S --max-error E`                    | Rids S and 2 rings around it of needles (collapse, Delaunay flips) within E; commits only if the worst angle there improves | no topology change |
+| `remesh -s S --edge L [--max-deviation D]`   | Rebuilds triangles at edge length L on the same surface                                                                     | no topology change |
+| `smooth -s S [--iterations 5] [--force 0.3]` | Volume-preserving relaxation of the interior; border fixed; IDs kept                                                        | no topology change |
 
 Patches may relax one or two rings of the surrounding surface where they meet it. Check every
 result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
@@ -138,6 +139,9 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
 - **Micro-tunnels (scan noise)**: `find handles --sphere <the region> --max-girth 1`, then
   `close-handle -s find.handles.1` and find again (IDs change) until none is left. Keep the
   sphere on the region: a sub-millimetre canal elsewhere may be a foramen.
+- **Needle triangles**: `find slivers --angle 1` → `tidy -s find.slivers.1 --max-error 0.01`,
+  find again (IDs change); on `no_change` (a cap on a sharp crease) go on with the next item.
+  `remesh` rebuilds at a fixed edge length and leaves new needles along its border.
 - **Hole through a thin plate (see-through)**: it is a handle: `find handles --sphere ...` →
   `close-handle -s find.handles.N` (one patch on each side of the plate).
 - **Separate two parts (e.g. the mandible)**: seeds must be large and reach close to every
@@ -224,7 +228,7 @@ Reason codes: `not_an_edge`, `link_condition`, `edge_exists`, `inverted`, `degen
 `unknown_vertex`, `removed_vertex`, `duplicate_vertex`, `nonmanifold_edge`, for `cap-band`
 `not_an_annulus`, `band_too_thin`, `cap_not_simple`, for `delete-shell` `last_shell`, for
 `transform` `not_rigid`, for operators `invalid_result` (every recipe failed the gate; see
-`attempts`), `unexpected_topology`, `not_a_disc`, `still_connected`, `loose_pieces`, and from the lock or
+`attempts`), `no_change` (nothing to improve), `unexpected_topology`, `not_a_disc`, `still_connected`, `loose_pieces`, and from the lock or
 `--max-deviation` `deviation_exceeded` and `protected_vertex`; `transform --frankfort` without
 its landmarks exits `2` with `missing_landmark`.
 

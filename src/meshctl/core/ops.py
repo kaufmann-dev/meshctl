@@ -123,12 +123,20 @@ def run_operator(
             tried.append({"attempt": attempt, "error": str(exc)})
             continue
         out = outcome_of(parent, cand)
+        if not len(out.touched):
+            tried.append({"attempt": attempt, "unchanged": True})
+            continue
         report = gate(out, full_check, parent, prior)
         if report.valid:
             break
         tried.append({"attempt": attempt, "invalid": report.summary()})
     else:
-        last = tried[-1].get("invalid") or tried[-1].get("error")
+        if all(t.get("unchanged") for t in tried):
+            raise EditRejectedError(
+                f"{name} changed nothing, no revision written",
+                {"reason": "no_change", "attempts": tried},
+            )
+        last = tried[-1].get("invalid") or tried[-1].get("error") or "no change"
         raise EditRejectedError(
             f"{name} found no valid result in {len(plan.recipes)} attempts, no revision "
             f"written (last: {last})",
@@ -434,6 +442,53 @@ def coarsen(
     return run_operator(
         ws,
         "coarsen",
+        {"selection": selection, "max_error": max_error},
+        build,
+        full_check=full_check,
+        max_deviation=max_error,
+    )
+
+
+TIDY_PASSES = 3
+TIDY_RINGS = 2  # a needle is reshaped with its neighbours: the region's border stays put
+
+
+def tidy(
+    ws: Workspace, selection: str, max_error: float, full_check: bool = False
+) -> dict[str, Any]:
+    """Rid the selection's faces and ``TIDY_RINGS`` rings around them of needles (collapse
+    needles and tiny edges, flip edges toward Delaunay) while staying within ``max_error`` of
+    the surface; that region's border stays put. Gentler flips if the free ones fold against
+    a nearby wall."""
+    if not max_error > 0:
+        raise UsageError("--max-error must be positive")
+
+    def build(mesh: Mesh) -> Plan:
+        from . import mr
+
+        faces = _grown(mesh, _region(mesh, _ids(ws, selection, mesh), selection), TIDY_RINGS)
+
+        verts = np.unique(mesh.faces[faces])
+        before = float(an.face_angles(mesh)[faces].min())
+
+        def recipe(max_angle: float | None) -> Recipe:
+            def run(p: Mesh) -> Candidate:
+                out, o2n = mr.tidy(p, faces, max_error, max_angle, TIDY_PASSES)
+                mine = np.zeros(out.n_vertices, dtype=bool)
+                mine[o2n[verts][o2n[verts] >= 0]] = True
+                after = float(an.face_angles(out)[mine[out.faces].all(axis=1)].min())
+                if after <= before:  # the worst needle is out of reach: commit nothing
+                    return Candidate(p, None, verts)
+                info = {"min_angle": [round(before, 4), round(after, 4)], "max_angle": max_angle}
+                return Candidate(out, o2n, verts, info)
+
+            return run
+
+        return Plan([recipe(None), recipe(10.0)], _same, "no change")
+
+    return run_operator(
+        ws,
+        "tidy",
         {"selection": selection, "max_error": max_error},
         build,
         full_check=full_check,

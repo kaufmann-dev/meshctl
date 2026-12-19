@@ -351,7 +351,7 @@ def find_slivers(
                     "min_angle": float(ang[faces].min()),
                     "min_edge": float(short[faces].min()),
                 },
-                "remesh --selection {sel}",
+                "tidy --selection {sel} --max-error 0.01",
             )
         )
     return sorted(out, key=lambda f: f.rank)

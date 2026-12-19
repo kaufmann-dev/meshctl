@@ -41,6 +41,7 @@ from .ops import fill_pocket as fill_pocket
 from .ops import remesh as remesh
 from .ops import separate as separate
 from .ops import smooth as smooth
+from .ops import tidy as tidy
 from .stlio import load_stl_soup, weld
 from .validate import DEFAULT_LIMIT, ValidationReport, validate_full
 from .workspace import Workspace
@@ -247,7 +248,15 @@ def _summary(meta: Any) -> str:
         return f"deleted {len(res.get('deleted_shells', []))} shells (IDs remapped)"
     if meta.command == "transform":
         return "transformed the whole mesh"
-    if meta.command in ("fill-pocket", "close-handle", "separate", "coarsen", "remesh", "smooth"):
+    if meta.command in (
+        "fill-pocket",
+        "close-handle",
+        "separate",
+        "coarsen",
+        "tidy",
+        "remesh",
+        "smooth",
+    ):
         where = meta.args.get("selection") or f"{meta.args.get('seed_a')}|{meta.args.get('seed_b')}"
         return (
             f"{meta.command} {where}: genus {res.get('genus_delta', 0):+d}, "

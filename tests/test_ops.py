@@ -170,3 +170,36 @@ def test_lock_limits_moves_and_protects(cli, stl, patch) -> None:
     assert code == 2
     assert cli("lock", "--off")[1]["lock"] is None
     assert cli("transform", "--translate", "1", "0", "0")[0] == 0
+
+
+def test_tidy_removes_a_needle_the_find_points_at(cli, stl, tmp_path) -> None:
+    plate = trimesh.creation.box(extents=[20, 20, 2])
+    for _ in range(3):
+        plate = plate.subdivide()
+    v = plate.vertices.copy()
+    top = np.flatnonzero((v[:, 2] > 0.9) & (np.abs(v[:, :2]).max(axis=1) < 5))
+    a = int(top[0])
+    b = next(int(j) for e in plate.edges if a in e for j in e if j != a and j in top)
+    v[a] += 0.95 * (v[b] - v[a])  # slide a vertex almost onto its neighbour: needles
+    cli("init", stl(trimesh.Trimesh(v, plate.faces, process=False)))
+    code, found = cli("find", "slivers", "--angle", "5")
+    assert found["count"] == 1, found
+    cmd = found["items"][0]["next"].split()[1:]
+    assert cmd[0] == "tidy"
+    before = Workspace.open(tmp_path / ".meshwork").load()
+    code, out = cli(*cmd)
+    assert code == 0 and out["genus_delta"] == 0 and out["shells_delta"] == 0, out
+    assert cli("find", "slivers", "--angle", "5")[1]["count"] == 0
+    after = Workspace.open(tmp_path / ".meshwork").load()
+    assert abs(after.volume() - before.volume()) < 1e-6
+
+
+def test_an_operator_that_changes_nothing_is_refused(cli, stl) -> None:
+    plate = trimesh.creation.box(extents=[20, 20, 2])
+    for _ in range(2):
+        plate = plate.subdivide()
+    cli("init", stl(plate))
+    cli("select", "top", "--box", "-5", "-5", "0.9", "5", "5", "1.1")
+    code, out = cli("tidy", "-s", "top", "--max-error", "0.01")
+    assert code == 3 and out["error"]["reason"] == "no_change", out
+    assert cli("log")[1]["head"] == 0

@@ -912,6 +912,20 @@ def coarsen(
 
 @app.command()
 @handled
+def tidy(
+    ctx: typer.Context,
+    selection: SelOpt,
+    max_error: Annotated[float, typer.Option(help="Largest allowed surface deviation.")],
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Rid the selection (and 2 rings around it) of needle triangles: collapse needles, flip
+    edges toward Delaunay, within --max-error of the surface; the region's border stays put."""
+    emit(api.tidy(_ws(ctx), selection, max_error, full_check), json_out)
+
+
+@app.command()
+@handled
 def remesh(
     ctx: typer.Context,
     selection: SelOpt,
