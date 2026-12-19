@@ -77,3 +77,40 @@ def test_slivers_thinner_than_the_gap_join_the_other_part() -> None:
     assert (part[10:20, 14:16, 16:24] == 2).all() and (part[5:25, 5:25, 5:12] == 1).all()
     contacts._drop_thin(plate, 1.5)
     assert (plate[5:25, 2:4, 5:25] == 1).all()
+
+
+def test_a_seeded_piece_cut_off_from_its_part_is_loose() -> None:
+    import trimesh
+
+    from meshctl.core.mesh import Mesh
+
+    boxes = [trimesh.creation.box(extents=(1, 1, 1)) for _ in range(4)]
+    for i, b in enumerate(boxes):
+        b.apply_translation((3.0 * i, 0, 0))
+    whole = trimesh.util.concatenate(boxes)
+    mesh = Mesh(np.asarray(whole.vertices), np.asarray(whole.faces))
+    seed_a = np.array([0, 1, 2, 16])  # box 0, and one vertex of box 2 (the seed reached past)
+    seed_b = np.array([8, 9, 10])  # box 1; box 3 holds no seed: untouched, kept
+    loose = contacts.chips(mesh, mesh.vertices, mesh.faces, seed_a, seed_b)
+    assert len(loose) == 1
+    assert set(np.unique(mesh.faces[loose[0]]).tolist()) == set(range(16, 24))
+
+
+def test_finish_refuses_to_drop_a_large_loose_piece() -> None:
+    import pytest
+    import trimesh
+
+    from meshctl.core import mr
+    from meshctl.core.errors import EditRejectedError
+    from meshctl.core.mesh import Mesh
+
+    boxes = [trimesh.creation.box(extents=(1, 1, 1)) for _ in range(3)]
+    for i, b in enumerate(boxes):
+        b.apply_translation((3.0 * i, 0, 0))
+    whole = trimesh.util.concatenate(boxes)
+    mesh = Mesh(np.asarray(whole.vertices), np.asarray(whole.faces))
+    cut = contacts.Cut(mr.to_mr(mesh), {"gap": 0.2})
+    with pytest.raises(EditRejectedError) as err:
+        contacts.finish(mesh, cut, np.array([0, 1, 16]), np.array([8, 9]), 0.0, 0.1)
+    assert err.value.details["reason"] == "loose_pieces"
+    assert err.value.details["pieces"][0]["volume"] == pytest.approx(1.0)

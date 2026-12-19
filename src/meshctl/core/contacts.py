@@ -31,14 +31,15 @@ from scipy.spatial import KDTree
 
 from . import analyze as an
 from . import validate
+from .errors import EditRejectedError
 from .mesh import FloatArray, IndexArray, IntArray, Mesh, to_float32_grid
 
 MAX_VOXELS = 40_000_000  # per zone; coarser voxels beyond this
 MARKER_DEPTHS = (0.5, 1.5, 3.0)  # seed vertices pushed inward by these many voxels
 REPAIR_ROUNDS = 4  # local reworks of cut faces that fold after rounding
-COMPACTNESS = 1  # watershed: weight of the distance to the marker against depth (voxels)
 BASIN_SHARE = 0.9  # share of a basin's markers one part needs to claim the whole basin
 GROW_ROUNDS = 2  # times a zone grows when its contact reaches the zone's walls
+LOOSE_LIMIT = 50  # loose pieces above this many gap**3 are refused, not dropped
 CHIP_ROUNDS = 2  # times loose chips are given to the other part and their zones re-cut
 
 
@@ -325,7 +326,7 @@ def label_zone(
     gap: float,
 ) -> ZoneCut | None:
     """Voxelize a zone and label its bone, or ``None`` when it holds no bone of both parts.
-    No part keeps a sliver thinner than ``gap`` between bone of the other."""
+    No part keeps a sliver thinner than about ``2 * gap`` between bone of the other."""
     from skimage.segmentation import watershed
 
     from . import mr
@@ -341,13 +342,9 @@ def label_zone(
     depth = ndi.gaussian_filter(_edt(solid), 1.0)
     depth[~solid] = 0
     markers = _basin_markers(depth, markers)
-    # Compact flooding: bone that no basin claims (two parts fused into one mass) goes to the
-    # nearest marker, with a preference for thin places, instead of to whichever front runs
-    # fastest along a ridge of depth (that grows fingers of one part into the other).
-    part = watershed(-depth, markers.astype(np.int32), mask=solid, compactness=COMPACTNESS).astype(
-        np.int8
-    )
-    _drop_thin(part, gap / 2 / voxel + 0.5)
+    part = watershed(-depth, markers.astype(np.int32), mask=solid).astype(np.int8)
+    # flooding can run a finger of one part along a ridge of depth into the other
+    _drop_thin(part, gap / voxel + 0.5)
     _join_strays(part)
     return ZoneCut(zone, voxel, solid, part, {"voxel": round(voxel, 4), "voxels": int(solid.size)})
 
@@ -361,26 +358,32 @@ class Piece:
     hi: FloatArray
 
 
-def chips(mesh: Mesh, v: FloatArray, f: IndexArray, anchors: IndexArray) -> list[IntArray]:
-    """Faces of each shell of the cut mesh ``(v, f)`` that holds no anchor vertex of ``mesh``
-    (the seeds and every vertex of shells the cut did not touch)."""
+def chips(
+    mesh: Mesh, v: FloatArray, f: IndexArray, seed_a: IndexArray, seed_b: IndexArray
+) -> list[IntArray]:
+    """Faces of each loose shell of the cut mesh ``(v, f)``: every shell except the main shell
+    of each part (the one holding most of its seed) and the shells the cut did not touch. A
+    seeded piece cut off from its part is loose too: the seed reached past the contact."""
     cut = Mesh(v, f)
     o2n = coordinate_map(mesh.vertices, v)
-    held = o2n[np.asarray(anchors, dtype=np.int64)]
     n, shell = cut.shells()
-    anchored = np.zeros(n, dtype=bool)
-    anchored[np.unique(shell[cut.faces_touching(held[held >= 0])])] = True
-    return [np.flatnonzero(shell == s) for s in np.flatnonzero(~anchored)]
-
-
-def anchors(mesh: Mesh, seed_a: IndexArray, seed_b: IndexArray) -> IntArray:
-    """Seed vertices plus every vertex of the shells the seeds are not on."""
+    vshell = np.full(len(v), -1, dtype=np.int64)
+    vshell[cut.faces.ravel()] = np.repeat(shell, 3)
+    keep = np.zeros(n, dtype=bool)
+    for seed in (seed_a, seed_b):
+        held = o2n[np.asarray(seed, dtype=np.int64)]
+        on = vshell[held[held >= 0]]
+        if len(on[on >= 0]):
+            keep[int(np.bincount(on[on >= 0], minlength=n).argmax())] = True
     _, old_shell = mesh.shells()
     seeds = np.concatenate([seed_a, seed_b]).astype(np.int64)
-    on = np.unique(old_shell[mesh.faces_touching(seeds)])
+    touched = np.isin(old_shell, old_shell[mesh.faces_touching(seeds)])
     other = np.ones(mesh.n_vertices, dtype=bool)
-    other[np.unique(mesh.faces[np.isin(old_shell, on)])] = False
-    return np.concatenate([seeds, np.flatnonzero(other)])
+    other[np.unique(mesh.faces[touched])] = False
+    held = o2n[np.flatnonzero(other)]
+    on = vshell[held[held >= 0]]
+    keep[np.unique(on[on >= 0])] = True
+    return [np.flatnonzero(shell == s) for s in np.flatnonzero(~keep)]
 
 
 def coordinate_map(old: FloatArray, new: FloatArray) -> IntArray:
@@ -453,9 +456,11 @@ def cut_apart(
     from . import mr
 
     labels = np.zeros(mesh.n_vertices, dtype=np.int64)
-    # far from the surface cut the partition is reliable; the seeds always win
+    # Every vertex takes the side of the surface cut except right at the cut, where a contact's
+    # rim is uncertain; the seeds always win. Both walls of a joint space or bite gap thereby
+    # mark their own part, so the solid behind each is labelled from its own surface.
     cut = cut_vertices(mesh, side)
-    far = KDTree(mesh.vertices[cut]).query(mesh.vertices)[0] > margin / 2
+    far = KDTree(mesh.vertices[cut]).query(mesh.vertices)[0] > gap + 2 * voxel
     on_a = np.zeros(mesh.n_vertices, dtype=bool)
     on_a[mesh.faces[side].ravel()] = True
     on_b = np.zeros(mesh.n_vertices, dtype=bool)
@@ -488,11 +493,10 @@ def cut_apart(
             zcs.append(zc)
     slabs = [zc.slab(gap) for zc in zcs]
     result, restored = _restored(mesh, mr.subtract(ref, [s for s in slabs if s is not None]))
-    keep = anchors(mesh, seed_a, seed_b)
     flipped = 0
     for _ in range(CHIP_ROUNDS):
         v, f = mr.arrays(result)
-        loose = chips(mesh, v, f, keep)
+        loose = chips(mesh, v, f, seed_a, seed_b)
         if not loose:
             break
         dirty = set()
@@ -568,8 +572,34 @@ def finish(
     out = Mesh(to_float32_grid(v), f)
     o2n = coordinate_map(mesh.vertices, out.vertices)
 
-    loose = chips(mesh, out.vertices, out.faces, anchors(mesh, seed_a, seed_b))
+    loose = chips(mesh, out.vertices, out.faces, seed_a, seed_b)
     volumes = [float(out.submesh(faces)[0].volume()) for faces in loose]
+    limit = LOOSE_LIMIT * float(cut.info["gap"]) ** 3
+    big = [i for i, vol in enumerate(volumes) if vol > limit]
+    if big:
+        pieces = []
+        for i in big:
+            p = out.vertices[np.unique(out.faces[loose[i]])]
+            pieces.append(
+                {
+                    "volume": round(volumes[i], 4),
+                    "bbox": [
+                        np.round(p.min(axis=0), 3).tolist(),
+                        np.round(p.max(axis=0), 3).tolist(),
+                    ],
+                }
+            )
+        raise EditRejectedError(
+            f"separate rejected, no revision written: {len(big)} piece(s) of bone would be cut "
+            "loose from both parts (largest "
+            f"{max(volumes[i] for i in big):.3g}); a seed reaches past the contact there",
+            {
+                "reason": "loose_pieces",
+                "pieces": pieces,
+                "hint": "trim the seed that covers bone of the other part near each piece "
+                "(`select --mode subtract --box ...`, or `--facing` to keep one wall of a gap)",
+            },
+        )
     if loose:
         drop = np.zeros(out.n_faces, dtype=bool)
         drop[np.concatenate(loose)] = True

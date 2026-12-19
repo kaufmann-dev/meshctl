@@ -141,16 +141,19 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
   contact, because the shortest surface cut between them decides where the contacts are; small
   seeds are just cut around. Build them from boxes: `select jaw --box <below the teeth>`, then
   `--mode add --box` over each condyle head up to just under the joint space (find it with
-  `slice`; in the slice, filled is solid). Where the joint is fused there is little surface
-  around the head: also add the floor of what is left of the joint space, `--mode add --box
-  <around the slit> --facing 0 0 1 60`, or the cut runs through the neck. `select skull --box
-  <the vault>`. `separate --seed-a jaw --seed-b skull` voxelizes a
-  `--margin` (4) box around each contact, splits the bone at its narrowest bridges and cuts
-  them with `--gap` (0.2) clearance (`--voxel`, default gap / 3); surfaces that are only close
-  are not touched. A box whose contact runs out of it grows (`zones_grown`); bone cut loose
-  from both parts is given back to the part it is joined to (`chips_rejoined`). `zones` lists
-  each box. `still_connected`: a seed misses a part or a contact lies outside every zone (grow
-  the seeds, raise `--margin`). It is slow (about 10 min on a 1.7M-face skull): run it once,
+  `slice`). Where the joint is fused there is little surface around the head, and the
+  shortest surface cut runs through the neck or over the fossa: seed both walls of what is
+  left of the joint space, `select jaw --mode add --box <around it> --facing 0 0 1 60` (its
+  floor) and `select skull --mode add --box <around it> --facing 0 0 -1 60` (its roof), plus
+  `select skull --box <the vault>`. Keep every box off bone of the other part.
+  `separate --seed-a jaw --seed-b skull` voxelizes a `--margin` (4) box around each contact,
+  splits the bone at its narrowest bridges and cuts them with `--gap` (0.2) clearance
+  (`--voxel`, default gap / 3); surfaces that are only close are not touched. A box whose
+  contact runs out of it grows (`zones_grown`); bone cut loose from both parts is given back
+  to the part it is joined to (`chips_rejoined`). `zones` lists each box. `still_connected`: a
+  seed misses a part or a contact lies outside every zone (grow the seeds, raise `--margin`).
+  `loose_pieces`: a seed covers bone of the other part at each listed `bbox` (trim it). It is
+  slow (about 12 min on a 1.7M-face skull): run it once,
   then check the cut with `slice` through each contact.
 - **Debris**: `find shells` → the `next` command (`delete-shell`). `gap` is the distance to
   the nearest other shell: a fragment floating a few mm away is debris, a part touching
@@ -216,7 +219,7 @@ Reason codes: `not_an_edge`, `link_condition`, `edge_exists`, `inverted`, `degen
 `unknown_vertex`, `removed_vertex`, `duplicate_vertex`, `nonmanifold_edge`, for `cap-band`
 `not_an_annulus`, `band_too_thin`, `cap_not_simple`, for `delete-shell` `last_shell`, for
 `transform` `not_rigid`, for operators `invalid_result` (every recipe failed the gate; see
-`attempts`), `unexpected_topology`, `not_a_disc`, `still_connected`, and from the lock or
+`attempts`), `unexpected_topology`, `not_a_disc`, `still_connected`, `loose_pieces`, and from the lock or
 `--max-deviation` `deviation_exceeded` and `protected_vertex`; `transform --frankfort` without
 its landmarks exits `2` with `missing_landmark`.
 
