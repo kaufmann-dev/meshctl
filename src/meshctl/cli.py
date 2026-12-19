@@ -272,13 +272,18 @@ def validate(
 @handled
 def export(
     ctx: typer.Context,
-    output: Annotated[Path, typer.Argument(help="Output .stl path.")],
+    output: Annotated[Path, typer.Argument(help="Output path: .stl, .ply, .obj or .3mf.")],
     ascii: Annotated[bool, typer.Option("--ascii", help="Write ASCII STL.")] = False,
     rev: RevOpt = None,
+    lod: Annotated[
+        float | None,
+        typer.Option(help="Write a decimated copy within this surface error (no revision)."),
+    ] = None,
     json_out: JsonOpt = False,
 ) -> None:
-    """Re-validate and write the mesh as binary (default) or ASCII STL."""
-    emit(api.export(_ws(ctx), output, ascii, rev), json_out)
+    """Write a valid revision as STL (binary or --ascii), PLY, OBJ or 3MF, labelled with the
+    revision and units; validates in full unless the revision is already known valid."""
+    emit(api.export(_ws(ctx), output, ascii, rev, lod=lod), json_out)
 
 
 def _log_text(d: dict[str, Any]) -> str:
@@ -708,13 +713,26 @@ def transform(
         str | None, typer.Option(help="Row-major 4x4 matrix: 16 numbers, comma or space separated.")
     ] = None,
     scale: Annotated[float | None, typer.Option(help="Uniform scale about the origin.")] = None,
+    frankfort: Annotated[
+        bool,
+        typer.Option(
+            "--frankfort",
+            help="Move into the Frankfort frame (needs landmarks porion_l, porion_r, "
+            "orbitale_l): FH plane = XY, origin mid-porion, +Y forward, +Z up.",
+        ),
+    ] = False,
     json_out: JsonOpt = False,
 ) -> None:
     """Move the whole mesh rigidly (one of --translate/--rotate/--matrix, optionally --scale
     applied first). Reflections and uneven scaling are rejected; the result is fully validated."""
     emit(
         api.transform(
-            _ws(ctx), translate=translate, rotate=rotate, matrix=_numbers(matrix), scale=scale
+            _ws(ctx),
+            translate=translate,
+            rotate=rotate,
+            matrix=_numbers(matrix),
+            scale=scale,
+            frankfort=frankfort,
         ),
         json_out,
     )
@@ -800,11 +818,19 @@ def report(
     reference: Annotated[
         int | None, typer.Option(help="Also measure surface deviation against this revision.")
     ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            help="Write a QA package here: report.json, report.md, deviation.png "
+            "(reference defaults to revision 0).",
+        ),
+    ] = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Overview of the head in one call: validity, size, shells, handles, pockets, thin area,
     creases, triangle quality and (with --reference) deviation. Cached per revision."""
-    emit(api.report(_ws(ctx), reference), json_out)
+    emit(api.report(_ws(ctx), reference, out), json_out)
 
 
 @app.command("fill-pocket")
@@ -925,3 +951,64 @@ def regions(ctx: typer.Context, json_out: JsonOpt = False) -> None:
     """List named regions: selections called region.NAME (e.g. region.mandible). find items
     and report name the regions they lie in."""
     emit(api.regions(_ws(ctx)), json_out)
+
+
+landmark_app = typer.Typer(no_args_is_help=True, help="Named anatomical surface points.")
+app.add_typer(landmark_app, name="landmark")
+
+
+@landmark_app.command("set")
+@handled
+def landmark_set(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="e.g. nasion, porion_l (see `landmark list`).")],
+    at: Annotated[
+        tuple[float, float, float], typer.Option(help="Point X Y Z; snapped to the surface.")
+    ],
+    json_out: JsonOpt = False,
+) -> None:
+    """Set (or move) a landmark: the closest surface point to --at."""
+    emit(api.landmark_set(_ws(ctx), name, at), json_out)
+
+
+@landmark_app.command("list")
+@handled
+def landmark_list(ctx: typer.Context, json_out: JsonOpt = False) -> None:
+    """Landmarks on the head and the standard ones still missing."""
+    emit(api.landmark_list(_ws(ctx)), json_out)
+
+
+@landmark_app.command("rm")
+@handled
+def landmark_rm(
+    ctx: typer.Context, name: Annotated[str, typer.Argument()], json_out: JsonOpt = False
+) -> None:
+    """Delete a landmark."""
+    emit(api.landmark_rm(_ws(ctx), name), json_out)
+
+
+@landmark_app.command("export")
+@handled
+def landmark_export(
+    ctx: typer.Context,
+    output: Annotated[Path, typer.Argument(help="Output .mrk.json path (3D Slicer).")],
+    coordinate_system: Annotated[
+        str, typer.Option(help="System the mesh coordinates are in: LPS or RAS.")
+    ] = "LPS",
+    json_out: JsonOpt = False,
+) -> None:
+    """Write the landmarks as a 3D Slicer point list."""
+    emit(api.landmark_export(_ws(ctx), output, coordinate_system), json_out)
+
+
+@app.command()
+@handled
+def measure(
+    ctx: typer.Context,
+    between: Annotated[
+        tuple[str, str] | None, typer.Option(help="Distance between two landmarks.")
+    ] = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Standard craniometric distances from the landmarks set (or --between A B)."""
+    emit(api.measure(_ws(ctx), between), json_out)

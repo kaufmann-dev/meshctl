@@ -64,7 +64,7 @@ def test_export_roundtrip(cli, stl, patch, tmp_path: Path) -> None:
         Workspace.open(tmp_path / ".meshwork").load().volume(), rel=1e-6
     )
     code, out = cli("export", str(tmp_path / "out_ascii.stl"), "--ascii", "--rev", "0")
-    assert code == 0 and out["format"] == "ascii"
+    assert code == 0 and out["format"] == "stl ascii"
     assert (tmp_path / "out_ascii.stl").read_text().startswith("solid")
 
 

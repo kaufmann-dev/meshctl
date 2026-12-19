@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import trimesh
-from trimesh.exchange import stl as trimesh_stl
 
 from .errors import NotFoundError, UsageError
 from .mesh import Mesh
@@ -52,13 +51,3 @@ def weld(soup: np.ndarray) -> Mesh:
     vertices = pts[np.sort(first)].astype(np.float64)
     faces = rank[inverse].reshape(-1, 3)
     return Mesh(vertices, faces)
-
-
-def write_stl(mesh: Mesh, path: Path, ascii: bool = False) -> None:
-    """Write the mesh as binary (default) or ASCII STL."""
-    tm = trimesh.Trimesh(mesh.vertices, mesh.faces, process=False, validate=False)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = trimesh_stl.export_stl_ascii(tm) if ascii else trimesh_stl.export_stl(tm)
-    mode = "w" if isinstance(data, str) else "wb"
-    with open(path, mode) as fh:
-        fh.write(data)

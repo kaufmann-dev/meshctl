@@ -17,6 +17,8 @@ from PIL import Image, ImageChops, ImageDraw
 
 from . import analyze as an
 from . import diff as diff_mod
+from . import formats, qa
+from . import landmarks as lm
 from . import render as rnd
 from . import selection as sel_mod
 from .camera import (
@@ -39,7 +41,7 @@ from .ops import fill_pocket as fill_pocket
 from .ops import remesh as remesh
 from .ops import separate as separate
 from .ops import smooth as smooth
-from .stlio import load_stl_soup, weld, write_stl
+from .stlio import load_stl_soup, weld
 from .validate import DEFAULT_LIMIT, ValidationReport, validate_full
 from .workspace import Workspace
 
@@ -161,10 +163,14 @@ def export(
     ascii: bool = False,
     rev: int | None = None,
     limit: int = DEFAULT_LIMIT,
+    lod: float | None = None,
 ) -> dict[str, Any]:
-    """Write the STL of a valid revision (validated in full first unless already known valid).
+    """Write a valid revision as STL, PLY, OBJ or 3MF (by suffix), validated in full first
+    unless already known valid. With ``lod`` a decimated copy within that error is written
+    instead (validated in full; no revision is created).
 
-    Workspace vertices are float32, exactly what STL stores, so the file is what was validated.
+    Workspace vertices are float32, exactly what these formats store, so the file is what was
+    validated.
     """
     r = ws.resolve(rev)
     mesh = ws.load(r)
@@ -178,16 +184,48 @@ def export(
                 {"revision": r, "validation": report.to_dict()},
             )
         known = _validation_record(report)
-    write_stl(mesh, output, ascii)
+    units = ws.config().units
+    extra: dict[str, Any] = {}
+    out_mesh = mesh
+    if lod is not None:
+        out_mesh, extra = _lod(mesh, lod, limit)
+    fmt = formats.write(out_mesh, output, label=f"rev {r}", units=units, ascii=ascii)
     return {
         "output": str(output.resolve()),
         "revision": r,
-        "format": "ascii" if ascii else "binary",
-        "n_vertices": mesh.n_vertices,
-        "n_faces": mesh.n_faces,
+        "format": fmt,
+        "units": units,
+        "n_vertices": out_mesh.n_vertices,
+        "n_faces": out_mesh.n_faces,
         "bytes": output.stat().st_size,
-        "validation": known["scope"],
+        "validation": known["scope"] if lod is None else "full",
+        **extra,
     }
+
+
+def _lod(mesh: Mesh, max_error: float, limit: int) -> tuple[Mesh, dict[str, Any]]:
+    """Decimate a copy within ``max_error``; halve the error until the result is valid."""
+    from . import mr
+
+    if not max_error > 0:
+        raise UsageError("--lod must be positive")
+    tried = []
+    for k in range(4):
+        err = max_error / 2**k
+        out, _ = mr.decimate(mesh, np.arange(mesh.n_faces), err)
+        report = validate_full(out, limit)
+        if report.valid:
+            break
+        tried.append({"max_error": err, "invalid": report.summary()})
+    else:
+        raise InvalidMeshError(
+            "no valid level of detail found; nothing written", {"attempts": tried}
+        )
+    dev = {
+        "lod_to_revision": float(np.abs(mr.signed_distances(mesh, out.vertices)).max()),
+        "revision_to_lod": float(np.abs(mr.signed_distances(out, mesh.vertices)).max()),
+    }
+    return out, {"lod": {"max_error": err, "attempts": k + 1, "faces_before": mesh.n_faces, **dev}}
 
 
 # --------------------------------------------------------------------------- history
@@ -436,10 +474,25 @@ def transform(
     rotate: tuple[str, float] | None = None,
     matrix: list[float] | None = None,
     scale: float | None = None,
+    frankfort: bool = False,
 ) -> dict[str, Any]:
-    """Rotate, translate and/or uniformly scale the whole mesh (one revision)."""
-    m = transform_matrix(translate=translate, rotate=rotate, matrix=matrix, scale=scale)
-    return run_transform(ws, m)
+    """Rotate, translate and/or uniformly scale the whole mesh (one revision), or move it into
+    the Frankfort frame defined by its landmarks. Landmarks move with it."""
+    if not frankfort:
+        m = transform_matrix(translate=translate, rotate=rotate, matrix=matrix, scale=scale)
+        return run_transform(ws, m)
+    if any(x is not None for x in (translate, rotate, matrix, scale)):
+        raise UsageError("--frankfort takes no other transform options")
+    mesh = ws.load()
+    m, vault_up = lm.frankfort_matrix(_landmark_points(ws, ws.head, mesh), mesh)
+    out = run_transform(ws, m)
+    out["frankfort"] = {"vault_up": vault_up}
+    if not vault_up:
+        out["warning"] = (
+            "most of the mesh lies below the Frankfort plane: check that porion_l/porion_r "
+            "are on the subject's left/right"
+        )
+    return out
 
 
 def edit(
@@ -1303,8 +1356,16 @@ def _deviation(ws: Workspace, rev: int, mesh: Mesh, reference: int) -> dict[str,
     return out
 
 
-def report(ws: Workspace, reference: int | None = None) -> dict[str, Any]:
-    """One-call overview of the head: validity, size, defects, triangle quality, deviation."""
+def report(
+    ws: Workspace, reference: int | None = None, out_dir: Path | None = None
+) -> dict[str, Any]:
+    """One-call overview of the head: validity, size, defects, triangle quality, deviation.
+
+    ``out_dir`` also writes a QA package there: ``report.json``, ``report.md`` (checks, deviation
+    histogram, repairs, landmarks, measurements, history) and ``deviation.png``.
+    """
+    if out_dir is not None and reference is None:
+        reference = 0
     t0 = time.perf_counter()
     rev = ws.head
     stats = ws.stats(rev)
@@ -1331,8 +1392,147 @@ def report(ws: Workspace, reference: int | None = None) -> dict[str, Any]:
         out["validation"]["hint"] = "run `meshctl validate` once to record full validity"
     if reference is not None:
         out["deviation"] = _r(_deviation(ws, rev, mesh, ws.resolve(reference)))
+    if out_dir is not None:
+        assert reference is not None
+        out["package"] = _qa_package(ws, rev, mesh, ws.resolve(reference), out, out_dir)
     out["seconds"] = round(time.perf_counter() - t0, 2)
     return out
+
+
+def _repairs(ws: Workspace, rev: int) -> list[dict[str, Any]]:
+    """Every revision on the path to ``rev`` with how far it moved the surface."""
+    from . import mr
+
+    chain = list(reversed(ws.ancestors(rev)))
+    rows = []
+    prev = ws.load(chain[0])
+    for r in chain[1:]:
+        meta = ws.meta(r)
+        cur = ws.load(r)
+        disp = None
+        if meta.command != "transform":
+            disp = float(np.abs(mr.signed_distances(prev, cur.vertices)).max())
+        seeds = [meta.args[k] for k in ("seed_a", "seed_b") if k in meta.args]
+        rows.append(
+            {
+                "rev": r,
+                "command": meta.command,
+                "region": meta.args.get("selection") or " | ".join(seeds) or None,
+                "summary": _summary(meta),
+                "max_displacement": disp,
+            }
+        )
+        prev = cur
+    return rows
+
+
+def _qa_package(
+    ws: Workspace, rev: int, mesh: Mesh, ref: int, rep: dict[str, Any], out_dir: Path
+) -> dict[str, Any]:
+    from . import mr
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hist = None
+    image = None
+    if ref != rev:
+        hist = qa.histogram(mr.signed_distances(ws.load(ref), mesh.vertices))
+        render(ws, mode="diff", against=ref, rev=rev, output=out_dir / "deviation.png")
+        image = "deviation.png"
+    points = _landmark_points(ws, rev, mesh)
+    marks = {n: {"point": p.tolist()} for n, p in points.items()}
+    measures = lm.measurements(points)
+    repairs = _repairs(ws, rev)
+    history = log(ws)["revisions"]
+    data = {
+        **rep,
+        "repairs": repairs,
+        "landmarks": marks,
+        "measurements": measures,
+        "deviation_histogram": hist,
+    }
+    (out_dir / "report.json").write_text(json.dumps(_r(data), indent=1))
+    text = qa.markdown(
+        rep,
+        units=ws.config().units,
+        histogram=hist,
+        repairs=repairs,
+        landmarks=marks,
+        measures=measures,
+        history=history,
+        image=image,
+    )
+    (out_dir / "report.md").write_text(text)
+    files = ["report.json", "report.md"] + ([image] if image else [])
+    return {"dir": str(out_dir.resolve()), "files": files}
+
+
+# --------------------------------------------------------------------------- landmarks
+
+
+def _landmark_points(ws: Workspace, rev: int, mesh: Mesh) -> dict[str, FloatArray]:
+    return {n: np.array(m["point"]) for n, m in lm.resolve(ws, rev, mesh).items()}
+
+
+def landmark_set(ws: Workspace, name: str, at: tuple[float, float, float]) -> dict[str, Any]:
+    """Snap a point to the head surface and store it as landmark ``name``."""
+    return lm.set_landmark(ws, name, at)
+
+
+def landmark_list(ws: Workspace) -> dict[str, Any]:
+    """Landmarks on the head (carried through transforms, snapped to the surface)."""
+    rev = ws.head
+    marks = lm.resolve(ws, rev, ws.load(rev))
+    return {
+        "revision": rev,
+        "landmarks": marks,
+        "missing_standard": [n for n in lm.STANDARD if n not in marks],
+    }
+
+
+def landmark_rm(ws: Workspace, name: str) -> dict[str, Any]:
+    lm.remove_landmark(ws, name)
+    return {"removed": name}
+
+
+def landmark_export(ws: Workspace, output: Path, coordinate_system: str = "LPS") -> dict[str, Any]:
+    """Write the head's landmarks as a 3D Slicer point list (``.mrk.json``).
+
+    ``coordinate_system`` names the system the mesh coordinates are in (Slicer reads it).
+    """
+    rev = ws.head
+    points = _landmark_points(ws, rev, ws.load(rev))
+    if not points:
+        raise NotFoundError("no landmarks to export; set some with `meshctl landmark set`")
+    data = lm.slicer_markups(points, coordinate_system, ws.config().units)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(data, indent=1))
+    return {"output": str(output.resolve()), "revision": rev, "landmarks": len(points)}
+
+
+def measure(ws: Workspace, between: tuple[str, str] | None = None) -> dict[str, Any]:
+    """Standard craniometric distances from the landmarks present, or one ``between`` pair."""
+    rev = ws.head
+    points = _landmark_points(ws, rev, ws.load(rev))
+    if between is not None:
+        missing = [n for n in between if n not in points]
+        if missing:
+            raise NotFoundError(f"landmark(s) not set: {', '.join(missing)}")
+        a, b = between
+        return {
+            "revision": rev,
+            "between": [a, b],
+            "distance": float(np.linalg.norm(points[a] - points[b])),
+        }
+    return {
+        "revision": rev,
+        "units": ws.config().units,
+        "measurements": lm.measurements(points),
+        "unavailable": {
+            k: [n for n in pair if n not in points]
+            for k, pair in lm.MEASUREMENTS.items()
+            if any(n not in points for n in pair)
+        },
+    }
 
 
 def lock(

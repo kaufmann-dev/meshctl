@@ -207,6 +207,19 @@ def clearance(mesh: Mesh, radius: float) -> FloatArray:
     return np.abs(signed_distances(mesh, centres))
 
 
+def project(mesh: Mesh, points: FloatArray) -> tuple[FloatArray, IntArray]:
+    """Closest surface point and its face for each of ``points``."""
+    part = mm.MeshPart(to_mr(mesh))
+    out = np.empty((len(points), 3))
+    faces = np.empty(len(points), dtype=np.int64)
+    for i, p in enumerate(np.asarray(points, dtype=np.float64).tolist()):
+        r = mm.findProjection(mm.Vector3f(*p), part)
+        q = r.proj.point
+        out[i] = (q.x, q.y, q.z)
+        faces[i] = r.proj.face.get()
+    return out, faces
+
+
 def first_hits(mesh: Mesh, origins: FloatArray, directions: FloatArray) -> FloatArray:
     """Distance along each ray (unit ``directions``) to the first surface hit; ``inf`` if none."""
     part = mm.MeshPart(to_mr(mesh))

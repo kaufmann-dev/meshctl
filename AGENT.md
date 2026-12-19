@@ -37,7 +37,8 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
    `meshctl render --mode diff --view orbit --selection NAME` (red = moved outward,
    blue = inward vs the parent revision; `--against REV` to compare with another) and
    `meshctl diff A B --json`.
-10. `meshctl undo` if it looks wrong; `meshctl export out.stl --json` when done.
+10. `meshctl undo` if it looks wrong; when done `meshctl report --out qa/` (QA package) and
+    `meshctl export out.stl --json` (also `.ply`, `.obj`, `.3mf`; `--lod E` for a lighter copy).
 
 ## Finding defects
 
@@ -149,6 +150,40 @@ head when locking) and never move protected vertices. An operator's region is it
 (plus relaxed rings); an atomic edit has none unless given `--allow SEL`. `meshctl lock` shows
 it, `--off` clears it, and `transform` refuses while it is on. Lock before repairing anatomy.
 
+## Landmarks and measurements
+
+`meshctl landmark set NAME --at X Y Z` snaps the point to the surface (`snapped` = how far). A
+landmark keeps the revision it was set on; on any other revision it is carried through the
+`transform`s in between and snapped again, so it survives repairs, undo and branches.
+`landmark list` also names the standard ones still missing; `landmark export out.mrk.json
+[--coordinate-system LPS|RAS]` writes a 3D Slicer point list (name the system the mesh is in).
+
+Standard names: `nasion`, `glabella`, `opisthocranion`, `euryon_l`/`_r`, `zygion_l`/`_r`,
+`porion_l`/`_r`, `orbitale_l`/`_r`, `prosthion`, `menton`, `gonion_l`/`_r`, `bregma`, `lambda`,
+`basion`, `opisthion` (`_l`/`_r` = the subject's left/right). Any other name is allowed.
+
+| `measure` key           | Between                   |
+| ----------------------- | ------------------------- |
+| `cranial_length`        | glabella – opisthocranion |
+| `cranial_breadth`       | euryon_l – euryon_r       |
+| `bizygomatic_breadth`   | zygion_l – zygion_r       |
+| `basion_bregma_height`  | basion – bregma           |
+| `upper_facial_height`   | nasion – prosthion        |
+| `total_facial_height`   | nasion – menton           |
+| `bigonial_breadth`      | gonion_l – gonion_r       |
+| `biporionic_breadth`    | porion_l – porion_r       |
+| `cranial_base_length`   | basion – nasion           |
+| `foramen_magnum_length` | basion – opisthion        |
+
+`measure --between A B` measures any pair. `transform --frankfort` (needs `porion_l`, `porion_r`,
+`orbitale_l`) moves the skull into the Frankfort frame: the plane through those three points
+becomes XY, the origin is mid-porion, +X points to the subject's right, +Y forward and +Z up.
+A `warning` means most of the mesh ended below the plane: check the left/right labels.
+
+`meshctl report --out DIR` writes `report.json`, `report.md` (checks, deviation histogram
+against `--reference`, default revision 0, every repair with its region and largest
+displacement, landmarks, measurements, history) and `deviation.png`.
+
 ## When an edit is rejected
 
 Exit code `3` with `{"ok": false, "error": {...}}` and no new revision. Read:
@@ -166,7 +201,8 @@ Reason codes: `not_an_edge`, `link_condition`, `edge_exists`, `inverted`, `degen
 `not_an_annulus`, `band_too_thin`, `cap_not_simple`, for `delete-shell` `last_shell`, for
 `transform` `not_rigid`, for operators `invalid_result` (every recipe failed the gate; see
 `attempts`), `unexpected_topology`, `not_a_disc`, `still_connected`, and from the lock or
-`--max-deviation` `deviation_exceeded` and `protected_vertex`.
+`--max-deviation` `deviation_exceeded` and `protected_vertex`; `transform --frankfort` without
+its landmarks exits `2` with `missing_landmark`.
 
 How to recover:
 
