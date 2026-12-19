@@ -22,6 +22,9 @@ From another folder, run it with `uv run --project /path/to/meshctl meshctl ...`
 `.meshwork/` is created in the current directory (override with `-w PATH` or
 `MESHCTL_WORKSPACE`).
 
+Geometry operations use [MeshLib](https://meshlib.io), which is free for non-commercial,
+evaluation and educational use only; commercial use requires a MeshLib commercial license.
+
 ## Quick start
 
 Commands below assume `meshctl` is on `PATH` (`source .venv/bin/activate`, or prefix `uv run`).

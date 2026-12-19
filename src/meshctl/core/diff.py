@@ -6,7 +6,6 @@ from typing import Any
 
 import numpy as np
 
-from .geometry import SurfaceDistance
 from .mesh import FloatArray, Mesh, dot
 
 
@@ -37,8 +36,9 @@ def deviation(cur: Mesh, ref: Mesh) -> tuple[FloatArray, str]:
         mag = np.sqrt(dot(d, d))
         sign = np.sign(dot(d, ref.vertex_normals()))
         return mag * np.where(sign == 0, 1.0, sign), "vertex_displacement"
-    _, _, signed = SurfaceDistance(ref.vertices, ref.faces).query(cur.vertices)
-    return signed, "surface_distance"
+    from . import mr
+
+    return mr.signed_distances(ref, cur.vertices), "surface_distance"
 
 
 def diff(a: Mesh, b: Mesh, rev_a: int, rev_b: int, top: int = 10) -> dict[str, Any]:
@@ -65,8 +65,10 @@ def diff(a: Mesh, b: Mesh, rev_a: int, rev_b: int, top: int = 10) -> dict[str, A
             }
         )
         return out
-    ab = SurfaceDistance(b.vertices, b.faces).query(a.vertices)[0]
-    ba = SurfaceDistance(a.vertices, a.faces).query(b.vertices)[0]
+    from . import mr
+
+    ab = np.abs(mr.signed_distances(b, a.vertices))
+    ba = np.abs(mr.signed_distances(a, b.vertices))
     both = np.concatenate([ab, ba])
     out.update(
         {

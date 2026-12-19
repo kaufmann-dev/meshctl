@@ -569,6 +569,7 @@ name = "meshctl"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "meshlib" },
     { name = "numpy" },
     { name = "pillow" },
     { name = "pydantic" },
@@ -586,6 +587,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "meshlib", specifier = "==3.2.0.75" },
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "pillow", specifier = ">=13.0.0" },
     { name = "pydantic", specifier = ">=2.14.4" },
@@ -598,6 +600,38 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=9.2.0" }]
+
+[[package]]
+name = "meshlib"
+version = "3.2.0.75"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "meshlib-core" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d3/56/bfe38bef4f6d866aa3d4811ae3c3c2adcd843d81bedf060d4cd7e1202f6c/meshlib-3.2.0.75-cp38-abi3-macosx_12_0_arm64.whl", hash = "sha256:2289a989b3f9aca863148de0cf32e2dda263a25acc9ea609ded9fadf4ff65c82", size = 21722265, upload-time = "2026-11-23T09:48:31.339Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/32/31955515cd972c7098d499e3a0ec98b2dee65140619dd0a9199f8653e5d0/meshlib-3.2.0.75-cp38-abi3-macosx_12_0_x86_64.whl", hash = "sha256:659d604df6583e02106279a5fedab720c7518e77c1d0ccc5b503f4194b6b995a", size = 21816531, upload-time = "2026-11-23T09:48:33.528Z" },
+    { url = "https://files.pythonhosted.org/packages/59/53/9def53dfc2a12836d494351768d91dac71f5662c11b078d6431501c7eb2f/meshlib-3.2.0.75-cp38-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:3b72fda55586af3b66e7241e2ec00a008d5ffcde00e4784021f2c3b5d8ad693b", size = 21189176, upload-time = "2026-11-23T09:48:35.831Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/4e/1b067d137cf926e2d110b5054ac6bad45d8ce7fe15f49ef72ca9c292111d/meshlib-3.2.0.75-cp38-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:fd6deb24a101e959857889d23520c4d6ccf7a432fdebb79105182db0033189c7", size = 21580401, upload-time = "2026-11-23T09:48:37.748Z" },
+    { url = "https://files.pythonhosted.org/packages/69/6f/e80fb889435f81eab815e11a7bb95ae6a608b4b70109bfc144a5e9315043/meshlib-3.2.0.75-cp38-abi3-win_amd64.whl", hash = "sha256:4276e2f02cf625eb4b98c994046c8a1101e25227824e27334f0c05ac9efa89c6", size = 19108950, upload-time = "2026-11-23T09:48:39.784Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/7b/95e49d3056b3eef291b3dd51905852567fd586d7407f3670e78f5c0a79c9/meshlib-3.2.0.75-cp38-abi3-win_arm64.whl", hash = "sha256:90f23052ace005670c8173a494d660febfdbc9108534e22f4da1c60989944ea6", size = 18893494, upload-time = "2026-11-23T09:48:42.096Z" },
+]
+
+[[package]]
+name = "meshlib-core"
+version = "3.2.0.75"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/59/41/57a690f57a9b03e52ebf85ff097a9224c267846f754bb8a647b9042daa0a/meshlib_core-3.2.0.75-cp38-abi3-macosx_12_0_arm64.whl", hash = "sha256:3412fe821945c8ae4f8542e0632aee5cac11eebb9353afe659a5d48251a81c4b", size = 30838239, upload-time = "2026-11-23T09:48:44.182Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/e6/6277cde5bf4245a6a93d85586c5aa2dd5c025b6a36505ae956cf6ed6ad7f/meshlib_core-3.2.0.75-cp38-abi3-macosx_12_0_x86_64.whl", hash = "sha256:c17e2518be670e7e5f3c71dbc2c3f64adb8fac4d52823a01ec99bf385601c33a", size = 34023117, upload-time = "2026-11-23T09:48:46.616Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/bf/7dde9e39911bdfeee4c9a57ecd026cad5d16f980c16e640c76c61591e356/meshlib_core-3.2.0.75-cp38-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:5f03b664ae155a6f5d8fa94432c3ec8effe5efab93a0be69da1515c3972d5e99", size = 39811580, upload-time = "2026-11-23T09:48:49.28Z" },
+    { url = "https://files.pythonhosted.org/packages/78/e5/5a173fd9bff1f93e907c232f48971238705359e8fb322acb48f4612b61bf/meshlib_core-3.2.0.75-cp38-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2832a00ccf7754e8e9a77cb8ebea6a3c9f4ebaf1609f1b0b5732fc2a42124c1f", size = 41247646, upload-time = "2026-11-23T09:48:52.321Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/1c/72f2fc746af6f09f268f18bab61f0831d972aad9648f0c98000a26f52720/meshlib_core-3.2.0.75-cp38-abi3-win_amd64.whl", hash = "sha256:0aff28446c8d39c776798ad774cd29a1343bddc8a45e2635ab19e36022b7fc15", size = 30348642, upload-time = "2026-11-23T09:48:55.007Z" },
+    { url = "https://files.pythonhosted.org/packages/e5/28/6c3b9c6516a9ca60a10085a23ccbe3dba731895d34c967f96285674908d2/meshlib_core-3.2.0.75-cp38-abi3-win_arm64.whl", hash = "sha256:d9ca2fcddac4f65d225630f04a78c8214e02a3e307d03d04811749d7b9c32b50", size = 28725617, upload-time = "2026-11-23T09:48:57.944Z" },
+]
 
 [[package]]
 name = "numpy"

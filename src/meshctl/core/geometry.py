@@ -1,4 +1,4 @@
-"""Vectorized geometric kernels: broad phases, triangle tests, ray casting, distances."""
+"""Vectorized geometric kernels: broad phases, triangle tests, ray casting, winding numbers."""
 
 from __future__ import annotations
 
@@ -301,106 +301,6 @@ class RayCaster:
         idx = np.flatnonzero(hit)
         best = idx[np.argmin(t[idx])]
         return float(t[best]), int(best)
-
-
-def closest_points_on_triangles(
-    p: FloatArray, a: FloatArray, b: FloatArray, c: FloatArray
-) -> FloatArray:
-    """Closest point on each triangle ``(a, b, c)`` to each point ``p`` (Ericson, vectorized)."""
-    ab, ac, ap = b - a, c - a, p - a
-    d1, d2 = dot(ab, ap), dot(ac, ap)
-    bp = p - b
-    d3, d4 = dot(ab, bp), dot(ac, bp)
-    cp = p - c
-    d5, d6 = dot(ab, cp), dot(ac, cp)
-    va = d3 * d6 - d5 * d4
-    vb = d5 * d2 - d1 * d6
-    vc = d1 * d4 - d3 * d2
-    with np.errstate(divide="ignore", invalid="ignore"):
-        denom = va + vb + vc
-        v = np.where(denom != 0, vb / denom, 0.0)
-        w = np.where(denom != 0, vc / denom, 0.0)
-        out = a + ab * v[:, None] + ac * w[:, None]
-        # Regions in reverse priority so earlier (Ericson-order) regions win.
-        m = (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0)
-        wbc = (d4 - d3) / ((d4 - d3) + (d5 - d6))
-        out[m] = (b + (c - b) * wbc[:, None])[m]
-        m = (vb <= 0) & (d2 >= 0) & (d6 <= 0)
-        wac = d2 / (d2 - d6)
-        out[m] = (a + ac * wac[:, None])[m]
-        m = (d6 >= 0) & (d5 <= d6)
-        out[m] = c[m]
-        m = (vc <= 0) & (d1 >= 0) & (d3 <= 0)
-        vab = d1 / (d1 - d3)
-        out[m] = (a + ab * vab[:, None])[m]
-        m = (d3 >= 0) & (d4 <= d3)
-        out[m] = b[m]
-        m = (d1 <= 0) & (d2 <= 0)
-        out[m] = a[m]
-    return out
-
-
-class SurfaceDistance:
-    """Point-to-surface distance queries against a fixed mesh.
-
-    Candidate faces are those incident to the ``k`` nearest vertices plus the faces with the
-    nearest centroids, which covers the closest face on well-formed meshes. Points that coincide
-    with a mesh vertex get distance 0 directly.
-    """
-
-    def __init__(self, vertices: FloatArray, faces: np.ndarray, k: int = 12) -> None:
-        self.v = vertices
-        self.f = faces.astype(np.int64)
-        self.k = min(k, len(vertices))
-        self.vtree = KDTree(vertices)
-        self.ctree = KDTree(vertices[self.f].mean(axis=1))
-        flat = self.f.ravel()
-        order = np.argsort(flat, kind="stable")
-        counts = np.bincount(flat, minlength=len(vertices))
-        self.ptr = np.zeros(len(vertices) + 1, dtype=np.int64)
-        np.cumsum(counts, out=self.ptr[1:])
-        self.vf = order // 3
-        self.normals = unit(_tri_cross(vertices[self.f]))
-
-    def query(self, points: FloatArray) -> tuple[FloatArray, IntArray, FloatArray]:
-        """Return ``(distance, face_id, signed_distance)`` per point (sign from face normal)."""
-        points = np.asarray(points, dtype=np.float64)
-        n = len(points)
-        dist = np.zeros(n)
-        face = np.full(n, -1, dtype=np.int64)
-        signed = np.zeros(n)
-        d0, nv = self.vtree.query(points)
-        exact = d0 == 0
-        face[exact] = self.vf[self.ptr[nv[exact]]]
-        todo = np.flatnonzero(~exact)
-        step = 20_000
-        for s in range(0, len(todo), step):
-            idx = todo[s : s + step]
-            _, kv = self.vtree.query(points[idx], k=self.k)
-            kv = kv.reshape(len(idx), -1)
-            _, kc = self.ctree.query(points[idx], k=min(4, len(self.f)))
-            kc = kc.reshape(len(idx), -1)
-            starts = self.ptr[kv].ravel()
-            lens = (self.ptr[kv + 1] - self.ptr[kv]).ravel()
-            owner = np.repeat(np.repeat(np.arange(len(idx)), kv.shape[1]), lens)
-            offs = np.arange(lens.sum()) - np.repeat(np.cumsum(lens) - lens, lens)
-            cf = self.vf[np.repeat(starts, lens) + offs]
-            owner = np.concatenate([owner, np.repeat(np.arange(len(idx)), kc.shape[1])])
-            cf = np.concatenate([cf, kc.ravel()])
-            pair = np.unique(np.stack([owner, cf], axis=1), axis=0)
-            owner, cf = pair[:, 0], pair[:, 1]
-            tri = self.v[self.f[cf]]
-            pts = points[idx][owner]
-            q = closest_points_on_triangles(pts, tri[:, 0], tri[:, 1], tri[:, 2])
-            dd = np.sqrt(dot(pts - q, pts - q))
-            order = np.lexsort((dd, owner))
-            first = order[np.r_[True, owner[order][1:] != owner[order][:-1]]]
-            o = owner[first]
-            dist[idx[o]] = dd[first]
-            face[idx[o]] = cf[first]
-            sgn = np.sign(dot(pts[first] - q[first], self.normals[cf[first]]))
-            signed[idx[o]] = dd[first] * np.where(sgn == 0, 1.0, sgn)
-        return dist, face, signed
 
 
 def winding_number(point: FloatArray, tris: FloatArray) -> float:
