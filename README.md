@@ -62,29 +62,30 @@ Add `--json` to any command for compact JSON on stdout (`{"ok": true, ...}` or
 
 ## Commands
 
-| Command                                                 | Purpose                                                                                          |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `init <in.stl>`                                         | Weld, validate (reject invalid input) and create revision 0                                      |
-| `info`, `validate`                                      | Mesh summary; full validity gate with failing element IDs                                        |
-| `report`                                                | One-call overview: validity, shells, handles, pockets, thin area, creases, triangle quality      |
-| `find shells\|handles\|pockets\|thin\|slivers\|creases` | Ranked defects, each saved as selection `find.KIND.N` with the command to run next               |
-| `log`, `undo`, `redo`, `checkout <rev>`, `diff <a> <b>` | History and revision comparison                                                                  |
-| `render`                                                | `--mode clay\|wire\|flat\|selection\|diff`, `--view overview\|orbit\|view`, `--clip R` (cutaway) |
-| `pick <meta.json> U V [U V ...]`                        | Pixels of a render or slice back to 3D point, face, vertex and normal                            |
-| `render-ids <selection>`                                | Labelled vertex IDs for a small selection (default cap 200; `--clip R` too)                      |
-| `slice --axis x\|y\|z` or `--normal NX NY NZ`           | 2D cross-section through `--through X Y Z` or `--selection`                                      |
-| `select <name>`, `selections`                           | `--sphere`, `--box`, `--ids`, `--all`, `--rerun`; `--mode`, `--expand-rings`                     |
-| `query <name>`                                          | `(id, x, y, z, nx, ny, nz)` table, `--with-edges`, default cap 300 (`--limit`)                   |
-| `move`, `split-edge`, `collapse-edge`, `flip-edge`      | JSON batches via `--file` or `--stdin`; `--full-check` validates the whole mesh                  |
-| `cap-band`                                              | Remove a handle: cut out a ring of faces and cap both openings (plugs a tunnel, cuts a pillar)   |
-| `delete-shell`                                          | Delete whole shells (debris) via a JSON batch `[{"vertex": id}]`                                 |
-| `transform`                                             | Whole-mesh `--translate`, `--rotate AXIS DEG`, `--matrix` and/or `--scale` (no reflections)      |
-| `fill-pocket`, `close-handle`, `separate`               | Repair operators: close a slit, close a tunnel, split a shell in two (e.g. the mandible)         |
-| `coarsen`, `remesh`, `smooth`                           | Region operators on a selection: decimate, rebuild triangles, relax                              |
-| `lock`                                                  | Keep every later edit within a deviation of a reference revision; protect selections             |
-| `export <out.stl>`                                      | Write binary STL (`--ascii` optional); validates fully unless the revision is known valid        |
+| Command                                                 | Purpose                                                                                                                     |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `init <in.stl>`                                         | Weld, validate (reject invalid input) and create revision 0                                                                 |
+| `info`, `validate`                                      | Mesh summary; full validity gate with failing element IDs                                                                   |
+| `report`                                                | One-call overview: validity, shells, handles, pockets, thin area, creases, triangle quality                                 |
+| `find shells\|handles\|pockets\|thin\|slivers\|creases` | Ranked defects, each saved as selection `find.KIND.N` with the command to run next                                          |
+| `log`, `undo`, `redo`, `checkout <rev>`, `diff <a> <b>` | History and revision comparison                                                                                             |
+| `render`                                                | `--mode clay\|wire\|flat\|selection\|diff`, `--view overview\|orbit\|view`, `--clip R` (cutaway), `--compare REV`, `--auto` |
+| `pick <meta.json> U V [U V ...]`                        | Pixels of a render or slice back to 3D point, face, vertex and normal                                                       |
+| `render-ids <selection>`                                | Labelled vertex IDs for a small selection (default cap 200; `--clip R` too)                                                 |
+| `slice --axis x\|y\|z` or `--normal NX NY NZ`           | 2D cross-section through `--through X Y Z` or `--selection`                                                                 |
+| `select <name>`, `selections`                           | `--sphere`, `--box`, `--ids`, `--all`, `--rerun`; `--mode`, `--expand-rings`                                                |
+| `regions`                                               | Named regions: selections called `region.NAME`                                                                              |
+| `query <name>`                                          | `(id, x, y, z, nx, ny, nz)` table, `--with-edges`, default cap 300 (`--limit`)                                              |
+| `move`, `split-edge`, `collapse-edge`, `flip-edge`      | JSON batches via `--file` or `--stdin`; `--full-check` validates the whole mesh                                             |
+| `cap-band`                                              | Remove a handle: cut out a ring of faces and cap both openings (plugs a tunnel, cuts a pillar)                              |
+| `delete-shell`                                          | Delete whole shells (debris) via a JSON batch `[{"vertex": id}]`                                                            |
+| `transform`                                             | Whole-mesh `--translate`, `--rotate AXIS DEG`, `--matrix` and/or `--scale` (no reflections)                                 |
+| `fill-pocket`, `close-handle`, `separate`               | Repair operators: close a slit, close a tunnel, split a shell in two (e.g. the mandible)                                    |
+| `coarsen`, `remesh`, `smooth`                           | Region operators on a selection: decimate, rebuild triangles, relax                                                         |
+| `lock`                                                  | Keep every later edit within a deviation of a reference revision; protect selections                                        |
+| `export <out.stl>`                                      | Write binary STL (`--ascii` optional); validates fully unless the revision is known valid                                   |
 
-Run `meshctl <command> --help` for every option. Edit formats and the recommended loop are in
+Run `meshctl <command> --help` for every option; `meshctl --fields a,b.c <command> --json` prints only those keys. Edit formats and the recommended loop are in
 the [agent guide][agent].
 
 ## Headless rendering

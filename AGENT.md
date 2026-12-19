@@ -24,13 +24,17 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
    - `meshctl render-ids NAME`: wireframe with each visible vertex ID labelled (≤ 200).
    - Hidden regions (teeth inside a closed jaw, cavities): add `--clip R` to `render` or
      `render-ids` to draw only faces within R of the target/selection; `pick` honours it.
+     `render --auto --target X Y Z` (or `--selection`) picks one view that sees the spot and
+     the clip it needs (`auto` in the result).
    - `meshctl query NAME --with-edges --json`: exact coordinates, normals and 1-ring
      neighbour IDs (every `v1`-`v2` pair there is an edge you can split, collapse or flip).
    - `meshctl slice --axis x --selection NAME --extent 20`: exact 2D profile (pickable).
 8. Repair with an operator (`fill-pocket`, `close-handle`, `separate`, `coarsen`, `remesh`,
    `smooth`; below) or edit with `move`, `split-edge`, `collapse-edge`, `flip-edge`, `cap-band`
    or `delete-shell`; move the whole mesh with `transform`.
-9. Check: `meshctl render --mode diff --view orbit --selection NAME` (red = moved outward,
+9. Check: `meshctl render --auto --target X Y Z --compare REV` shows REV (left) and the result
+   (right) from the same camera in one image (`pick` maps to the right one), or
+   `meshctl render --mode diff --view orbit --selection NAME` (red = moved outward,
    blue = inward vs the parent revision; `--against REV` to compare with another) and
    `meshctl diff A B --json`.
 10. `meshctl undo` if it looks wrong; `meshctl export out.stl --json` when done.
@@ -57,17 +61,19 @@ A pocket's `area`, `depth`, `rim_length` and `disc` describe the region `fill-po
 
 ## Conventions
 
-| Topic       | Rule                                                                                                |
-| ----------- | --------------------------------------------------------------------------------------------------- |
-| Views       | `front` looks from -Y (+Z up, +X right), `right` from +X, `top` from +Z (+Y up)                     |
-| Angles      | `--azimuth 0 --elevation 0` = front; azimuth 90 = from +X; elevation 90 = from above                |
-| Pixels      | Origin at the image's top-left; `U` right, `V` down; integer pixel = its centre                     |
-| Scale       | Every tile has a scale bar and an XYZ triad (`in`/`out` = axis points into/out of the screen)       |
-| Coordinates | Stored as float32-exact values (what STL holds); outputs print the shortest exact decimals          |
-| Vertex IDs  | Row indices of the current revision; `move` and `flip-edge` keep them; `split-edge` appends new IDs |
-| Collapses   | Compact IDs: read `removed_ids` and `remap` in the result, then re-query                            |
-| Selections  | Follow renumbering edits; on another branch geometric ones rerun, `--ids` ones go stale             |
-| Revisions   | `log` shows history; editing after `undo`/`checkout` branches and clears redo                       |
+| Topic        | Rule                                                                                                                                |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Views        | `front` looks from -Y (+Z up, +X right), `right` from +X, `top` from +Z (+Y up)                                                     |
+| Angles       | `--azimuth 0 --elevation 0` = front; azimuth 90 = from +X; elevation 90 = from above                                                |
+| Pixels       | Origin at the image's top-left; `U` right, `V` down; integer pixel = its centre                                                     |
+| Scale        | Every tile has a scale bar and an XYZ triad (`in`/`out` = axis points into/out of the screen)                                       |
+| Coordinates  | Stored as float32-exact values (what STL holds); outputs print the shortest exact decimals                                          |
+| Vertex IDs   | Row indices of the current revision; `move` and `flip-edge` keep them; `split-edge` appends new IDs                                 |
+| Collapses    | Compact IDs: read `removed_ids` and `remap` in the result, then re-query                                                            |
+| Selections   | Follow renumbering edits; on another branch geometric ones rerun, `--ids` ones go stale                                             |
+| Revisions    | `log` shows history; editing after `undo`/`checkout` branches and clears redo                                                       |
+| Regions      | Selections named `region.NAME` (e.g. `region.mandible`); `regions` lists them, `find` items and `report` name the ones they lie in  |
+| Fewer tokens | `meshctl --fields a,b.c CMD --json` prints only those keys; on lists they apply per element (`--fields items.selection,items.next`) |
 
 ## Edit batches
 

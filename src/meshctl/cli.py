@@ -133,11 +133,31 @@ def _text(obj: Any, indent: int = 0) -> list[str]:
     return lines
 
 
+_FIELDS: list[list[str]] | None = None  # set by the global --fields option
+
+
+def _pick(obj: Any, paths: list[list[str]]) -> Any:
+    """Keep only the dotted ``paths`` of ``obj``; lists apply the paths to every element."""
+    if any(not p for p in paths):
+        return obj
+    if isinstance(obj, list):
+        return [_pick(x, paths) for x in obj]
+    if not isinstance(obj, dict):
+        return obj
+    return {
+        k: _pick(obj[k], [p[1:] for p in paths if p[0] == k])
+        for k in dict.fromkeys(p[0] for p in paths)
+        if k in obj
+    }
+
+
 def emit(
     data: dict[str, Any], json_out: bool, text: Callable[[dict[str, Any]], str] | None = None
 ) -> None:
-    """Print a successful result."""
+    """Print a successful result (only the ``--fields`` paths, when given)."""
     data = _clean(data)
+    if _FIELDS is not None:
+        data, text = _pick(data, _FIELDS), None
     if json_out:
         sys.stdout.write(json.dumps({"ok": True, **data}, separators=(",", ":")) + "\n")
     else:
@@ -199,8 +219,17 @@ def main(
         Path,
         typer.Option("--workspace", "-w", envvar="MESHCTL_WORKSPACE", help="Workspace directory."),
     ] = Path(DEFAULT_DIRNAME),
+    fields: Annotated[
+        str | None,
+        typer.Option(
+            help="Print only these comma-separated (dotted) result keys, e.g. "
+            "items.selection,items.next; lists apply them to every element."
+        ),
+    ] = None,
 ) -> None:
     """meshctl: headless mesh inspection and validated direct editing."""
+    global _FIELDS
+    _FIELDS = [f.strip().split(".") for f in fields.split(",") if f.strip()] if fields else None
     ctx.obj = workspace
 
 
@@ -345,6 +374,13 @@ def render(
     clip: ClipOpt = None,
     rev: RevOpt = None,
     output: OutOpt = None,
+    compare: Annotated[
+        int | None, typer.Option(help="Show this revision (left) beside the rendered one.")
+    ] = None,
+    auto: Annotated[
+        bool,
+        typer.Option("--auto", help="Choose a single view that sees the target/selection."),
+    ] = False,
     json_out: JsonOpt = False,
 ) -> None:
     """Render shaded views to PNG plus a sidecar JSON usable by `pick`."""
@@ -366,6 +402,8 @@ def render(
             clip=clip,
             rev=rev,
             output=output,
+            compare=compare,
+            auto=auto,
         ),
         json_out,
     )
@@ -879,3 +917,11 @@ def lock(
 ) -> None:
     """Show, set or clear the anatomy lock that every edit and operator must respect."""
     emit(api.lock(_ws(ctx), max_deviation, reference, protect, off), json_out)
+
+
+@app.command()
+@handled
+def regions(ctx: typer.Context, json_out: JsonOpt = False) -> None:
+    """List named regions: selections called region.NAME (e.g. region.mandible). find items
+    and report name the regions they lie in."""
+    emit(api.regions(_ws(ctx)), json_out)

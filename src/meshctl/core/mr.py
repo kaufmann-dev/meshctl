@@ -207,6 +207,17 @@ def clearance(mesh: Mesh, radius: float) -> FloatArray:
     return np.abs(signed_distances(mesh, centres))
 
 
+def first_hits(mesh: Mesh, origins: FloatArray, directions: FloatArray) -> FloatArray:
+    """Distance along each ray (unit ``directions``) to the first surface hit; ``inf`` if none."""
+    part = mm.MeshPart(to_mr(mesh))
+    out = np.full(len(origins), np.inf)
+    for i, (o, d) in enumerate(zip(origins.tolist(), directions.tolist(), strict=True)):
+        hit = mm.rayMeshIntersect(part, mm.Line3f(mm.Vector3f(*o), mm.Vector3f(*d)))
+        if hit:
+            out[i] = hit.distanceAlongLine
+    return out
+
+
 def tunnel_faces(mesh: Mesh, max_length: float) -> IntArray:
     """Faces of one band per independent handle shorter than ``max_length`` (MeshLib)."""
     s = mm.DetectTunnelSettings()

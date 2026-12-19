@@ -29,10 +29,10 @@ from .camera import (
     safe_up,
 )
 from .edits import run_edit, run_transform, transform_matrix
-from .errors import InvalidMeshError, NotFoundError, UsageError
+from .errors import InvalidMeshError, MeshctlError, NotFoundError, UsageError
 from .geometry import RayCaster
 from .lock import clear_lock, set_lock
-from .mesh import FloatArray, IntArray, Mesh, cross, unit
+from .mesh import FloatArray, IndexArray, IntArray, Mesh, cross, unit
 from .ops import close_handle as close_handle
 from .ops import coarsen as coarsen
 from .ops import fill_pocket as fill_pocket
@@ -351,6 +351,43 @@ def select(
     return out
 
 
+def _region_ids(ws: Workspace, mesh: Mesh) -> dict[str, IntArray]:
+    """Vertex IDs of every usable ``region.*`` selection on ``mesh`` (the head)."""
+    out = {}
+    for path in sorted(ws.selections_dir.glob("region.*.json")):
+        try:
+            out[path.stem] = sel_mod.resolve(ws, path.stem, mesh=mesh).ids
+        except MeshctlError:
+            continue
+    return out
+
+
+def _regions_of(vertices: IndexArray, regions: dict[str, IntArray]) -> list[str]:
+    """Regions holding most of ``vertices``."""
+    return [
+        name[len("region.") :]
+        for name, ids in regions.items()
+        if len(vertices) and np.isin(vertices, ids).mean() > 0.5
+    ]
+
+
+def regions(ws: Workspace) -> dict[str, Any]:
+    """Named anatomical regions: selections called ``region.<name>``."""
+    rows = []
+    for path in sorted(ws.selections_dir.glob("region.*.json")):
+        s = sel_mod.summary(ws, sel_mod.load(ws, path.stem))
+        rows.append(
+            {
+                "region": path.stem[len("region.") :],
+                "selection": path.stem,
+                "count": s["count"],
+                "bbox": s["bbox"],
+                "stale": s["stale"],
+            }
+        )
+    return {"regions": rows}
+
+
 def selections(ws: Workspace) -> dict[str, Any]:
     """List stored selections with staleness."""
     out = []
@@ -454,6 +491,69 @@ def _focus(
     return 0.5 * (lo + hi), None, 0.5 * diag, None
 
 
+def _fibonacci(n: int) -> FloatArray:
+    """``n`` unit directions spread evenly over the sphere."""
+    k = np.arange(n) + 0.5
+    z = 1 - 2 * k / n
+    r = np.sqrt(1 - z * z)
+    phi = k * math.pi * (3 - math.sqrt(5))
+    return np.column_stack([r * np.cos(phi), r * np.sin(phi), z])
+
+
+def _auto_view(
+    mesh: Mesh,
+    center: FloatArray,
+    normal: FloatArray | None,
+    natural: float,
+    ids: IntArray | None,
+) -> dict[str, Any]:
+    """Pick the direction from which most of 9 sample points near the focus are visible.
+
+    Candidates are 64 directions; ties go to the one closest to the region's normal. If even
+    the best one sees under 60 % of the samples, the direction that clipping can clear best is
+    used, with ``clip`` just inside the nearest occluder.
+    """
+    from . import mr
+
+    pool = ids
+    if pool is None or not len(pool):
+        d2 = ((mesh.vertices - center) ** 2).sum(axis=1)
+        pool = np.flatnonzero(d2 <= (0.5 * natural) ** 2)
+        if not len(pool):
+            pool = np.argsort(d2)[:9]
+    pts = mesh.vertices[pool]
+    picked = [int(np.argmin(((pts - center) ** 2).sum(axis=1)))]
+    dist = ((pts - pts[picked[0]]) ** 2).sum(axis=1)
+    while len(picked) < min(9, len(pool)):
+        picked.append(int(np.argmax(dist)))
+        dist = np.minimum(dist, ((pts - pts[picked[-1]]) ** 2).sum(axis=1))
+    samples = pool[picked]
+    p, n = mesh.vertices[samples], mesh.vertex_normals(samples)
+    dirs = _fibonacci(64)
+    eps = 1e-3 * natural
+    origins = (p[None, :, :] + eps * dirs[:, None, :]).reshape(-1, 3)
+    rays = np.repeat(dirs, len(p), axis=0)
+    t = mr.first_hits(mesh, origins, rays).reshape(len(dirs), len(p))
+    facing = (dirs @ n.T) > 0.05
+    open_ = facing & np.isinf(t)
+    tie = 0.01 * (dirs @ normal) if normal is not None else np.zeros(len(dirs))
+    best = int(np.argmax(open_.mean(axis=1) + tie))
+    out: dict[str, Any] = {"visible": float(open_[best].mean())}
+    if out["visible"] < 0.6:
+        # Occluders farther from the focus than the samples can be clipped away.
+        reach = 1.1 * float(np.sqrt(((p - center) ** 2).sum(axis=1)).max()) + eps
+        hit = origins.reshape(len(dirs), len(p), 3) + t[..., None] * dirs[:, None, :]
+        far = np.where(np.isinf(t), np.inf, np.sqrt(((hit - center) ** 2).sum(axis=-1)))
+        clearable = facing & (far > reach)
+        best = int(np.argmax(clearable.mean(axis=1) + tie))
+        blockers = far[best][np.isfinite(far[best])]
+        if len(blockers):
+            out["clip"] = max(0.98 * float(blockers.min()), reach)
+        out["visible"] = float(clearable[best].mean())
+    az, el = angles_from_direction(dirs[best])
+    return {"azimuth": az, "elevation": el, **out}
+
+
 def _clip_faces(mesh: Mesh, center: FloatArray, radius: float) -> IntArray:
     """Faces whose centroid lies within ``radius`` of ``center`` (the ``--clip`` rule)."""
     c = mesh.vertices[mesh.faces].mean(axis=1)
@@ -493,11 +593,15 @@ def render(
     clip: float | None = None,
     rev: int | None = None,
     output: Path | None = None,
+    compare: int | None = None,
+    auto: bool = False,
 ) -> dict[str, Any]:
     """Render a contact sheet or single view to PNG plus a pickable sidecar JSON.
 
     ``clip`` keeps only faces within that distance of the focus point (target, selection
-    centroid or mesh centre), cutting away whatever would hide the region.
+    centroid or mesh centre), cutting away whatever would hide the region. ``compare`` puts
+    revision ``compare`` (left) beside this one (right) under the same cameras. ``auto`` picks a
+    single view of the target from which it is visible, clipping occluders if it must.
     """
     r = ws.resolve(rev)
     mesh = ws.load(r)
@@ -507,6 +611,17 @@ def render(
     if perspective and view == "overview":
         raise UsageError("overview sheets are orthographic; use --view view or orbit")
     center, normal, natural, ids = _focus(ws, mesh, r, selection, target)
+    chosen: dict[str, Any] = {}
+    if auto:
+        if selection is None and target is None:
+            raise UsageError("--auto needs --target or --selection")
+        if azimuth is not None or elevation is not None:
+            raise UsageError("--auto chooses the angles; drop --azimuth/--elevation")
+        chosen = _auto_view(mesh, center, normal, natural, ids)
+        azimuth, elevation, view = chosen["azimuth"], chosen["elevation"], "view"
+        size = size or 512
+        if clip is None:
+            clip = chosen.get("clip")
     view_mesh, keep, vids = _clipped(mesh, center, clip)
 
     style = rnd.Style(flat=mode == "flat", wire=mode == "wire")
@@ -584,7 +699,23 @@ def render(
         + (f" | selection {selection}" if selection else "")
         + (f" | clip {clip:g} {units}" if clip is not None else "")
     )
-    image, viewports = rnd.compose(tiles, cols, header, units, ticks, legend)
+    shown = tiles
+    if compare is not None:
+        c = ws.resolve(compare)
+        ref_mesh, _, _ = _clipped(ws.load(c), center, clip)
+        plain = rnd.Style(flat=style.flat, wire=style.wire)
+        ref_tiles = rnd.render_tiles(ref_mesh, cams, plain)
+        shown = []
+        for old, new in zip(ref_tiles, tiles, strict=True):
+            shown.append(rnd.Tile(old.name, f"rev {c} | {old.label}", old.camera, old.image))
+            shown.append(rnd.Tile(new.name, f"rev {r} | {new.label}", new.camera, new.image))
+        cols = 2
+        header += f" | left rev {c}, right rev {r}"
+        extra["compare"] = c
+    image, all_viewports = rnd.compose(shown, cols, header, units, ticks, legend)
+    viewports = all_viewports if compare is None else all_viewports[1::2]
+    if chosen:
+        extra["auto"] = chosen
     path = _output_path(ws, output, f"{view}-{mode}-r{r}")
     meta_path = rnd.save_with_sidecar(
         image,
@@ -1083,6 +1214,7 @@ def find(
         items = an.find_creases(mesh, p["angle"], restrict)
     listed = items if all_items else items[:limit]
     splitter = an.ShellSplitter(mesh) if kind == "handles" and listed else None
+    named = _region_ids(ws, mesh)
     for old in ws.selections_dir.glob(f"find.{kind}.*.json"):
         old.unlink()
     rows = []
@@ -1101,6 +1233,9 @@ def find(
             faces=len(f.faces),
             **f.metrics,
         )
+        if named:
+            inside = f.vertices if f.vertices is not None else np.unique(mesh.faces[f.faces])
+            row["region"] = _regions_of(inside, named)
         if f.next:
             row["next"] = "meshctl " + f.next.replace("{sel}", name)
         rows.append(_r(row))
@@ -1185,6 +1320,13 @@ def report(ws: Workspace, reference: int | None = None) -> dict[str, Any]:
         "info": _r({k: v for k, v in info(ws, rev).items() if k not in ("revision", "head")}),
         **core,
     }
+    named = _region_ids(ws, mesh)
+    if named:
+        per: dict[str, int] = {}
+        for band in an.face_clusters(mesh.faces, _tunnels(ws, rev, mesh, 20.0)):
+            for name in _regions_of(np.unique(mesh.faces[band]), named):
+                per[name] = per.get(name, 0) + 1
+        out["handles"] = {**out["handles"], "by_region": per}
     if known.get("valid") is None:
         out["validation"]["hint"] = "run `meshctl validate` once to record full validity"
     if reference is not None:
