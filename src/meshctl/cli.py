@@ -613,3 +613,50 @@ def cap_band(
     """Remove a handle: [{"vertices": [ids]}]; the ring of faces on those vertices is cut out
     and both openings are capped (plugs a tunnel or cuts a pillar)."""
     _edit("cap-band", ctx, file, stdin, full_check, json_out)
+
+
+@app.command("delete-shell")
+@handled
+def delete_shell(
+    ctx: typer.Context,
+    file: FileOpt = None,
+    stdin: StdinOpt = False,
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Delete whole shells: [{"vertex": id}] removes the shell containing each vertex
+    (debris, or a piece cut off by cap-band). IDs compact like a collapse."""
+    _edit("delete-shell", ctx, file, stdin, full_check, json_out)
+
+
+def _numbers(text: str | None) -> list[float] | None:
+    if text is None:
+        return None
+    try:
+        return [float(x) for x in text.replace(",", " ").split()]
+    except ValueError as exc:
+        raise UsageError(f"not a list of numbers: {text!r}") from exc
+
+
+@app.command()
+@handled
+def transform(
+    ctx: typer.Context,
+    translate: Annotated[Vec3Opt, typer.Option(help="Translate by X Y Z.")] = None,
+    rotate: Annotated[
+        tuple[str, float] | None, typer.Option(help="Rotate about an axis: AXIS DEGREES (x|y|z).")
+    ] = None,
+    matrix: Annotated[
+        str | None, typer.Option(help="Row-major 4x4 matrix: 16 numbers, comma or space separated.")
+    ] = None,
+    scale: Annotated[float | None, typer.Option(help="Uniform scale about the origin.")] = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Move the whole mesh rigidly (one of --translate/--rotate/--matrix, optionally --scale
+    applied first). Reflections and uneven scaling are rejected; the result is fully validated."""
+    emit(
+        api.transform(
+            _ws(ctx), translate=translate, rotate=rotate, matrix=_numbers(matrix), scale=scale
+        ),
+        json_out,
+    )

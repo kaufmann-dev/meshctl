@@ -75,7 +75,9 @@ Add `--json` to any command for compact JSON on stdout (`{"ok": true, ...}` or
 | `query <name>`                                          | `(id, x, y, z, nx, ny, nz)` table, `--with-edges`, default cap 300 (`--limit`)                   |
 | `move`, `split-edge`, `collapse-edge`, `flip-edge`      | JSON batches via `--file` or `--stdin`; `--full-check` validates the whole mesh                  |
 | `cap-band`                                              | Remove a handle: cut out a ring of faces and cap both openings (plugs a tunnel, cuts a pillar)   |
-| `export <out.stl>`                                      | Re-validate and write binary STL (`--ascii` optional)                                            |
+| `delete-shell`                                          | Delete whole shells (debris) via a JSON batch `[{"vertex": id}]`                                 |
+| `transform`                                             | Whole-mesh `--translate`, `--rotate AXIS DEG`, `--matrix` and/or `--scale` (no reflections)      |
+| `export <out.stl>`                                      | Write binary STL (`--ascii` optional); validates fully unless the revision is known valid        |
 
 Run `meshctl <command> --help` for every option. Edit formats and the recommended loop are in
 the [agent guide][agent].

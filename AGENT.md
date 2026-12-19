@@ -23,7 +23,8 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
    - `meshctl query NAME --with-edges --json`: exact coordinates, normals and 1-ring
      neighbour IDs (every `v1`-`v2` pair there is an edge you can split, collapse or flip).
    - `meshctl slice --axis x --selection NAME --extent 20`: exact 2D profile (pickable).
-7. Edit with `move`, `split-edge`, `collapse-edge`, `flip-edge` or `cap-band` (below).
+7. Edit with `move`, `split-edge`, `collapse-edge`, `flip-edge`, `cap-band` or `delete-shell`
+   (below); move the whole mesh with `transform`.
 8. Check: `meshctl render --mode diff --view orbit --selection NAME` (red = moved outward,
    blue = inward vs the parent revision; `--against REV` to compare with another) and
    `meshctl diff A B --json`.
@@ -56,6 +57,10 @@ only the region around changed faces.
 | `collapse-edge` | `{"v1": 12, "v2": 15, "keep": "midpoint"}` (`"v1"`, `"v2"`) or `"pos": [x, y, z]`    | IDs refer to the pre-batch numbering; `keep: "v2"` keeps v2, otherwise v1 stays                      |
 | `flip-edge`     | `{"v1": 12, "v2": 15}`                                                               | Replaces diagonal (v1, v2) with the edge joining the two opposite vertices                           |
 | `cap-band`      | `{"vertices": [ids]}`                                                                | Ring of faces on those vertices is cut out, both loops capped; genus −1. IDs compact like a collapse |
+| `delete-shell`  | `{"vertex": 12}`                                                                     | Deletes the whole shell containing the vertex; never the last one. IDs compact like a collapse       |
+
+`transform` is not a batch: `meshctl transform --rotate z 90`, `--translate X Y Z`,
+`--matrix "16 numbers"` (row-major) and/or `--scale S`; it is validated in full.
 
 There is no falloff, smoothing or sculpting: compute smooth deformations yourself and send them
 as one `move` batch. Example: push a bump outward along the normals with a quadratic falloff.
@@ -96,8 +101,9 @@ Exit code `3` with `{"ok": false, "error": {...}}` and no new revision. Read:
 | `issues[].kinds`                  | `crossing`: walls pass through each other; `vertex_fold`/`edge_fold`: triangles folded over neighbours |
 
 Reason codes: `not_an_edge`, `link_condition`, `edge_exists`, `inverted`, `degenerate`,
-`unknown_vertex`, `removed_vertex`, `duplicate_vertex`, `nonmanifold_edge`, and for `cap-band`
-`not_an_annulus`, `band_too_thin`, `cap_not_simple`.
+`unknown_vertex`, `removed_vertex`, `duplicate_vertex`, `nonmanifold_edge`, for `cap-band`
+`not_an_annulus`, `band_too_thin`, `cap_not_simple`, for `delete-shell` `last_shell` and for
+`transform` `not_rigid`.
 
 How to recover:
 

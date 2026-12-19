@@ -26,7 +26,7 @@ from .camera import (
     half_height_from_distance,
     safe_up,
 )
-from .edits import run_edit
+from .edits import run_edit, run_transform, transform_matrix
 from .errors import InvalidMeshError, NotFoundError, UsageError
 from .geometry import RayCaster
 from .mesh import FloatArray, IntArray, Mesh, cross, unit
@@ -196,6 +196,10 @@ def _summary(meta: Any) -> str:
         return f"flipped {len(res.get('flipped', []))} edges"
     if meta.command == "cap-band":
         return f"capped {len(res.get('capped', []))} bands (topology changed)"
+    if meta.command == "delete-shell":
+        return f"deleted {len(res.get('deleted_shells', []))} shells (IDs remapped)"
+    if meta.command == "transform":
+        return "transformed the whole mesh"
     return meta.command
 
 
@@ -373,8 +377,22 @@ def query(ws: Workspace, name: str, limit: int = 300, with_edges: bool = False) 
 # --------------------------------------------------------------------------- editing
 
 
+def transform(
+    ws: Workspace,
+    *,
+    translate: tuple[float, float, float] | None = None,
+    rotate: tuple[str, float] | None = None,
+    matrix: list[float] | None = None,
+    scale: float | None = None,
+) -> dict[str, Any]:
+    """Rotate, translate and/or uniformly scale the whole mesh (one revision)."""
+    m = transform_matrix(translate=translate, rotate=rotate, matrix=matrix, scale=scale)
+    return run_transform(ws, m)
+
+
 def edit(ws: Workspace, kind: str, raw: Any, full_check: bool = False) -> dict[str, Any]:
-    """Apply one batch of ``move``/``split-edge``/``collapse-edge``/``flip-edge``/``cap-band``."""
+    """Apply one batch of ``move``/``split-edge``/``collapse-edge``/``flip-edge``/``cap-band``/
+    ``delete-shell``."""
     return run_edit(ws, kind, raw, full_check)
 
 

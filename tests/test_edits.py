@@ -362,3 +362,50 @@ def test_ear_clip_handles_crescent_and_rejects_figure_eight() -> None:
     with pytest.raises(_ItemError) as exc:
         _ear_clip(eight, list(range(16)))  # type: ignore[arg-type]
     assert exc.value.details["reason"] == "cap_not_simple"
+
+
+# ------------------------------------------------------------------------ delete-shell, transform
+
+
+def _two_spheres() -> trimesh.Trimesh:
+    far = icosphere(radius=2.0, subdivisions=2)
+    far.apply_translation([30.0, 0, 0])
+    return trimesh.util.concatenate([icosphere(), far])
+
+
+def test_delete_shell_removes_debris_and_compacts(cli, stl, patch) -> None:
+    cli("init", stl(_two_spheres()))
+    cli("select", "far", "--sphere", "30", "0", "0", "3")
+    vid = cli("query", "far")[1]["rows"][0][0]
+    big_before = cli("info")[1]["n_vertices"] - cli("query", "far")[1]["count"]
+    code, out = cli("delete-shell", "--file", patch([{"vertex": vid}]))
+    assert code == 0, out
+    assert len(out["deleted_shells"]) == 1 and out["deleted_shells"][0]["volume"] > 0
+    info = cli("info")[1]
+    assert info["components"] == 1 and info["n_vertices"] == big_before
+    assert cli("validate")[0] == 0
+
+
+def test_delete_shell_refuses_last_shell(cli, stl, patch) -> None:
+    cli("init", stl(icosphere()))
+    code, out = cli("delete-shell", "--file", patch([{"vertex": 0}]))
+    assert code == 3 and out["error"]["reason"] == "last_shell"
+    code, out = cli("delete-shell", "--file", patch([{"vertex": 10**6}]))
+    assert code == 3 and out["error"]["reason"] == "unknown_vertex"
+
+
+def test_transform_rotates_rigidly_and_rejects_reflection(cli, stl) -> None:
+    cli("init", stl(_two_spheres()))
+    before = cli("info")[1]
+    code, out = cli("transform", "--rotate", "z", "90")
+    assert code == 0, out
+    after = cli("info")[1]
+    assert after["volume"] == pytest.approx(before["volume"], rel=1e-5)
+    assert after["center"][1] == pytest.approx(before["center"][0], abs=1e-3)
+    code, out = cli("transform", "--translate", "1", "2", "3", "--scale", "2")
+    assert code == 0 and out["scale"] == pytest.approx(2.0)
+    mirror = "-1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1"
+    code, out = cli("transform", "--matrix", mirror)
+    assert code == 3 and out["error"]["reason"] == "not_rigid"
+    code, out = cli("transform", "--translate", "1", "0", "0", "--rotate", "x", "10")
+    assert code == 2

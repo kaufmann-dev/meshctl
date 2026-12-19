@@ -127,12 +127,19 @@ class CapBandItem(_Item):
         return v
 
 
+class DeleteShellItem(_Item):
+    """``{"vertex": id}``: delete the whole shell (connected component) containing the vertex."""
+
+    vertex: int
+
+
 ITEM_MODELS: dict[str, type[_Item]] = {
     "move": MoveItem,
     "split-edge": SplitItem,
     "collapse-edge": CollapseItem,
     "flip-edge": FlipItem,
     "cap-band": CapBandItem,
+    "delete-shell": DeleteShellItem,
 }
 
 
@@ -785,12 +792,71 @@ def apply_cap_band(mesh: Mesh, items: list[CapBandItem]) -> EditOutcome:
     )
 
 
+# --------------------------------------------------------------------------- delete-shell
+
+
+def apply_delete_shell(mesh: Mesh, items: list[DeleteShellItem]) -> EditOutcome:
+    """Delete whole shells (IDs refer to the pre-batch numbering), then compact."""
+    n_shells, flabel = mesh.shells()
+    vlabel = np.full(mesh.n_vertices, -1, dtype=np.int64)
+    vlabel[mesh.faces.ravel()] = np.repeat(flabel, 3)
+    doomed: dict[int, int] = {}
+    for i, it in enumerate(items):
+        if not 0 <= it.vertex < mesh.n_vertices:
+            raise EditRejectedError(
+                f"item {i}: vertex {it.vertex} does not exist",
+                {"item": i, "reason": "unknown_vertex", "vertex": it.vertex},
+            )
+        doomed.setdefault(int(vlabel[it.vertex]), i)
+    if len(doomed) >= n_shells:
+        raise EditRejectedError(
+            "delete-shell rejected: it would delete every shell",
+            {"reason": "last_shell", "shells": n_shells},
+        )
+    kill = np.isin(flabel, list(doomed))
+    face_areas = mesh.face_areas()
+    signed = mesh.signed_volumes()
+    removed = []
+    for shell, item in doomed.items():
+        sel = flabel == shell
+        removed.append(
+            {
+                "item": item,
+                "faces": int(sel.sum()),
+                "vertices": int((vlabel == shell).sum()),
+                "volume": float(signed[sel].sum()),
+                "area": float(face_areas[sel].sum()),
+            }
+        )
+    keep_v = ~np.isin(vlabel, list(doomed))
+    old_to_new = np.full(mesh.n_vertices, -1, dtype=np.int64)
+    old_to_new[keep_v] = np.arange(int(keep_v.sum()))
+    out = Mesh(mesh.vertices[keep_v], old_to_new[mesh.faces[~kill]])
+    info: dict[str, Any] = {
+        "deleted_shells": removed,
+        "removed_vertex_count": int((~keep_v).sum()),
+        "remap": _remap_runs(old_to_new),
+        "remap_rule": "new_id = old_id + shift for old IDs in [old_from, old_to]; "
+        "IDs not listed are unchanged; removed IDs no longer exist",
+    }
+    return EditOutcome(
+        mesh=out,
+        affected_faces=np.zeros(0, dtype=np.int64),
+        topology_changed=True,
+        ids_remapped=True,
+        info=info,
+        item_vertices=[set() for _ in items],
+        old_to_new=old_to_new,
+    )
+
+
 APPLY = {
     "move": apply_move,
     "split-edge": apply_split,
     "collapse-edge": apply_collapse,
     "flip-edge": apply_flip,
     "cap-band": apply_cap_band,
+    "delete-shell": apply_delete_shell,
 }
 
 
@@ -821,6 +887,93 @@ def inferred_validation(ws: Workspace, rev: int, report: ValidationReport) -> di
     if report.scope == "full" or parent.get("valid"):
         return {"valid": True, "scope": report.scope if report.scope == "full" else "inferred"}
     return {"valid": None, "scope": report.scope}
+
+
+def transform_matrix(
+    *,
+    translate: Vec3 | None = None,
+    rotate: tuple[str, float] | None = None,
+    matrix: list[float] | None = None,
+    scale: float | None = None,
+) -> FloatArray:
+    """4x4 matrix of ``scale`` (uniform, about the origin) followed by one rigid motion."""
+    given = [translate is not None, rotate is not None, matrix is not None]
+    if sum(given) > 1:
+        raise UsageError("give only one of --translate, --rotate, --matrix (plus --scale)")
+    if not any(given) and scale is None:
+        raise UsageError("give one of --translate, --rotate, --matrix or --scale")
+    m = np.eye(4)
+    if translate is not None:
+        m[:3, 3] = translate
+    elif rotate is not None:
+        axis, deg = rotate
+        if axis.lower() not in ("x", "y", "z"):
+            raise UsageError("--rotate needs an axis x, y or z and an angle in degrees")
+        k = "xyz".index(axis.lower())
+        i, j = [d for d in range(3) if d != k]
+        c, s_ = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+        m[i, i], m[i, j], m[j, i], m[j, j] = c, -s_, s_, c
+    elif matrix is not None:
+        if len(matrix) != 16:
+            raise UsageError("--matrix needs 16 numbers (a row-major 4x4 matrix)")
+        m = np.asarray(matrix, dtype=np.float64).reshape(4, 4)
+    if scale is not None:
+        if not scale > 0:
+            raise UsageError("--scale must be positive")
+        m = m @ np.diag([scale, scale, scale, 1.0])
+    return m
+
+
+def _similarity_scale(m: FloatArray) -> float:
+    """Uniform scale factor of a rotation/translation/uniform-scale matrix, else reject."""
+    a = m[:3, :3]
+    det = float(np.linalg.det(a))
+    if not np.allclose(m[3], [0, 0, 0, 1]) or det <= 0:
+        raise EditRejectedError(
+            "transform rejected: only rotations, translations and uniform scaling are allowed "
+            "(no reflections or projective parts)",
+            {"reason": "not_rigid", "determinant": det},
+        )
+    s = det ** (1.0 / 3.0)
+    if not np.allclose(a.T @ a, s * s * np.eye(3), rtol=0.0, atol=1e-9 * max(s * s, 1.0)):
+        raise EditRejectedError(
+            "transform rejected: the matrix shears or scales unevenly",
+            {"reason": "not_rigid", "determinant": det},
+        )
+    return s
+
+
+def run_transform(ws: Workspace, matrix: FloatArray) -> dict[str, Any]:
+    """Apply a similarity transform to the whole mesh as one revision (full validation)."""
+    s = _similarity_scale(matrix)
+    head = ws.head
+    mesh = ws.load(head)
+    v = to_float32_grid(mesh.vertices @ matrix[:3, :3].T + matrix[:3, 3])
+    out = Mesh(v, mesh.faces)
+    report = validate_full(out)
+    if not report.valid:
+        raise EditRejectedError(
+            f"transform rejected, no revision written: {report.summary()}",
+            {"validation": report.to_dict()},
+        )
+    info = {"matrix": matrix.tolist(), "scale": s, "volume": out.volume()}
+    meta = ws.commit(
+        out,
+        "transform",
+        {"full_check": True},
+        topology_changed=False,
+        result=info,
+        patch={"matrix": matrix.tolist()},
+        parent_mesh=mesh,
+        shells=report.shells,
+        validation=inferred_validation(ws, head, report),
+    )
+    return {
+        "revision": meta.rev,
+        "parent": meta.parent,
+        **info,
+        "validation": {"scope": report.scope, "seconds": report.stats.get("seconds")},
+    }
 
 
 def run_edit(ws: Workspace, kind: str, raw: Any, full_check: bool = False) -> dict[str, Any]:
