@@ -23,7 +23,7 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
    - `meshctl query NAME --with-edges --json`: exact coordinates, normals and 1-ring
      neighbour IDs (every `v1`-`v2` pair there is an edge you can split, collapse or flip).
    - `meshctl slice --axis x --selection NAME --extent 20`: exact 2D profile (pickable).
-7. Edit with `move`, `split-edge`, `collapse-edge` or `flip-edge` (below).
+7. Edit with `move`, `split-edge`, `collapse-edge`, `flip-edge` or `cap-band` (below).
 8. Check: `meshctl render --mode diff --view orbit --selection NAME` (red = moved outward,
    blue = inward vs the parent revision; `--against REV` to compare with another) and
    `meshctl diff A B --json`.
@@ -49,12 +49,13 @@ Send a JSON list via `--file patch.json` or `--stdin`. Items apply in order on t
 mesh; the gate validates the final result. `--full-check` validates the whole mesh instead of
 only the region around changed faces.
 
-| Command         | Item                                                                                 | Notes                                                                           |
-| --------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| `move`          | `{"id": 12, "dx": 0.1, "dy": -0.2, "dz": 0}` or `{"id": 12, "x": 1, "y": 2, "z": 3}` | Missing `d*` = 0; missing absolute keys keep their value; each ID once          |
-| `split-edge`    | `{"v1": 12, "v2": 15, "t": 0.5}` or `{"v1": 12, "v2": 15, "pos": [x, y, z]}`         | Returns `new_vertex_ids`; later items may use them                              |
-| `collapse-edge` | `{"v1": 12, "v2": 15, "keep": "midpoint"}` (`"v1"`, `"v2"`) or `"pos": [x, y, z]`    | IDs refer to the pre-batch numbering; `keep: "v2"` keeps v2, otherwise v1 stays |
-| `flip-edge`     | `{"v1": 12, "v2": 15}`                                                               | Replaces diagonal (v1, v2) with the edge joining the two opposite vertices      |
+| Command         | Item                                                                                 | Notes                                                                                                |
+| --------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `move`          | `{"id": 12, "dx": 0.1, "dy": -0.2, "dz": 0}` or `{"id": 12, "x": 1, "y": 2, "z": 3}` | Missing `d*` = 0; missing absolute keys keep their value; each ID once                               |
+| `split-edge`    | `{"v1": 12, "v2": 15, "t": 0.5}` or `{"v1": 12, "v2": 15, "pos": [x, y, z]}`         | Returns `new_vertex_ids`; later items may use them                                                   |
+| `collapse-edge` | `{"v1": 12, "v2": 15, "keep": "midpoint"}` (`"v1"`, `"v2"`) or `"pos": [x, y, z]`    | IDs refer to the pre-batch numbering; `keep: "v2"` keeps v2, otherwise v1 stays                      |
+| `flip-edge`     | `{"v1": 12, "v2": 15}`                                                               | Replaces diagonal (v1, v2) with the edge joining the two opposite vertices                           |
+| `cap-band`      | `{"vertices": [ids]}`                                                                | Ring of faces on those vertices is cut out, both loops capped; genus −1. IDs compact like a collapse |
 
 There is no falloff, smoothing or sculpting: compute smooth deformations yourself and send them
 as one `move` batch. Example: push a bump outward along the normals with a quadratic falloff.
@@ -72,6 +73,16 @@ for vid, x, y, z, nx, ny, nz in q["rows"]:
 print(json.dumps(moves))' | meshctl move --stdin --json
 ```
 
+### Closing a hole
+
+- `move` can reshape but never change topology. It closes a dead-end pocket by flattening the
+  pocket's faces onto a smooth membrane spanning its rim, but only if that patch is a disc.
+- A hole you can see through, or one that wraps around a pillar, is a handle. First cut it with
+  `cap-band`, using a thin ring of faces across the tunnel or around the pillar (e.g. vertices
+  from a thin `--box` slab), then fill the pockets that are left.
+- Very fine triangles squeezed onto a small membrane fall below float32 resolution
+  (`degenerate_faces`). Coarsen the pocket first with `collapse-edge` batches.
+
 ## When an edit is rejected
 
 Exit code `3` with `{"ok": false, "error": {...}}` and no new revision. Read:
@@ -85,7 +96,8 @@ Exit code `3` with `{"ok": false, "error": {...}}` and no new revision. Read:
 | `issues[].kinds`                  | `crossing`: walls pass through each other; `vertex_fold`/`edge_fold`: triangles folded over neighbours |
 
 Reason codes: `not_an_edge`, `link_condition`, `edge_exists`, `inverted`, `degenerate`,
-`unknown_vertex`, `removed_vertex`, `duplicate_vertex`, `nonmanifold_edge`.
+`unknown_vertex`, `removed_vertex`, `duplicate_vertex`, `nonmanifold_edge`, and for `cap-band`
+`not_an_annulus`, `band_too_thin`, `cap_not_simple`.
 
 How to recover:
 
@@ -96,5 +108,8 @@ How to recover:
   collapse a different edge or flip a neighbouring edge first.
 - **`edge_exists` / `inverted` on `flip-edge`**: the quad is not convex or already connected;
   pick another diagonal.
+- **`not_an_annulus` / `band_too_thin` / `cap_not_simple` on `cap-band`**: the listed vertices
+  must carry a single ring of faces at least two faces wide whose loops are close to planar;
+  adjust the slab's position, thickness or direction.
 - Exit code `2` means the JSON or arguments are malformed (message names the item and field);
   exit code `1` with `stale_selection` means run `meshctl select NAME --rerun`.

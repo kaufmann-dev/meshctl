@@ -40,6 +40,26 @@ def tetrahedron() -> trimesh.Trimesh:
     return trimesh.Trimesh(v, f, process=False)
 
 
+def torus(major: float = 10.0, minor: float = 3.0, nu: int = 24, nv: int = 12) -> trimesh.Trimesh:
+    """Genus-1 torus around +Z; vertex ``i * nv + j`` sits at major angle ``i``, minor ``j``."""
+    u = np.repeat(np.arange(nu) * 2 * np.pi / nu, nv)
+    w = np.tile(np.arange(nv) * 2 * np.pi / nv, nu)
+    r = major + minor * np.cos(w)
+    v = np.column_stack([r * np.cos(u), r * np.sin(u), minor * np.sin(w)])
+    i, j = np.meshgrid(np.arange(nu), np.arange(nv), indexing="ij")
+    a = i * nv + j
+    b = ((i + 1) % nu) * nv + j
+    c = ((i + 1) % nu) * nv + (j + 1) % nv
+    d = i * nv + (j + 1) % nv
+    f = np.vstack(
+        [
+            np.column_stack([a.ravel(), b.ravel(), c.ravel()]),
+            np.column_stack([a.ravel(), c.ravel(), d.ravel()]),
+        ]
+    )
+    return trimesh.Trimesh(v, f, process=False)
+
+
 def write_stl(mesh: trimesh.Trimesh, path: Path) -> Path:
     """Export as binary STL (triangle soup, like real inputs)."""
     mesh.export(path)

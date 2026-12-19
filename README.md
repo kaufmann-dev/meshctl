@@ -71,6 +71,7 @@ Add `--json` to any command for compact JSON on stdout (`{"ok": true, ...}` or
 | `select <name>`, `selections`                           | `--sphere`, `--box`, `--ids`, `--all`, `--rerun`; `--mode`, `--expand-rings`                     |
 | `query <name>`                                          | `(id, x, y, z, nx, ny, nz)` table, `--with-edges`, default cap 300 (`--limit`)                   |
 | `move`, `split-edge`, `collapse-edge`, `flip-edge`      | JSON batches via `--file` or `--stdin`; `--full-check` validates the whole mesh                  |
+| `cap-band`                                              | Remove a handle: cut out a ring of faces and cap both openings (plugs a tunnel, cuts a pillar)   |
 | `export <out.stl>`                                      | Re-validate and write binary STL (`--ascii` optional)                                            |
 
 Run `meshctl <command> --help` for every option. Edit formats and the recommended loop are in

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
 import pytest
 import trimesh
-from conftest import cube, icosphere, tetrahedron
+from conftest import cube, icosphere, tetrahedron, torus
 
 from meshctl.core.errors import EXIT_INVALID, EXIT_USAGE
 from meshctl.core.mesh import Mesh
@@ -263,3 +264,93 @@ def test_split_keeps_selection_valid(cli, stl, patch, tmp_path: Path) -> None:
     cli("split-edge", "--file", patch([{"v1": v1, "v2": v2}]))
     code, out = cli("query", "cap")
     assert code == 0
+
+
+def _torus_rings(cli, rings: range) -> list[int]:
+    """Workspace IDs of torus vertices on the given 15-degree major-angle rings."""
+    cli("select", "all", "--all")
+    rows = cli("query", "all", "--limit", "100000")[1]["rows"]
+    out = []
+    for vid, x, y, *_ in rows:
+        k = round(math.degrees(math.atan2(y, x)) / 15.0) % 24
+        if k in rings:
+            out.append(vid)
+    return out
+
+
+def test_cap_band_removes_torus_handle(cli, stl, patch) -> None:
+    code, out = cli("init", stl(torus()))
+    assert code == 0, out
+    vol0 = cli("info")[1]["volume"]
+    band = _torus_rings(cli, range(0, 3))
+    middle = _torus_rings(cli, range(1, 2))
+    code, out = cli("cap-band", "--file", patch([{"vertices": band}]))
+    assert code == 0, out
+    assert out["topology_changed"] and out["capped"][0]["loop_lengths"] == [12, 12]
+    assert out["capped"][0]["band_faces"] == 2 * 2 * 12
+    assert out["removed_ids"] == sorted(middle)
+    info = cli("info")[1]
+    assert info["genus"] == 0 and info["components"] == 1
+    assert info["n_vertices"] == 24 * 12 - 12 and info["volume"] < vol0
+    assert out["capped"][0]["cap_faces"] == 2 * (12 - 2)
+    assert cli("validate")[0] == 0
+
+
+def test_cap_band_rejects_non_rings(cli, stl, patch) -> None:
+    cli("init", stl(torus()))
+    # the outer half of the tube over a few rings is a disc, not a ring
+    cli("select", "outer", "--box", "11", "-4", "-4", "14", "4", "4")
+    strip = [r[0] for r in cli("query", "outer", "--limit", "1000")[1]["rows"]]
+    code, out = cli("cap-band", "--file", patch([{"vertices": strip}]))
+    assert code == 3 and out["error"]["reason"] == "not_an_annulus"
+    # a single ring of vertices carries no face at all
+    code, out = cli("cap-band", "--file", patch([{"vertices": _torus_rings(cli, range(0, 1))}]))
+    assert code == 3 and out["error"]["reason"] == "not_an_annulus"
+    code, out = cli("cap-band", "--file", patch([{"vertices": [1, 2, 3]}]))
+    assert code == 2
+    assert cli("log")[1]["head"] == 0
+
+
+def test_cap_band_separating_ring_makes_two_shells(cli, stl, patch) -> None:
+    """A ring around a rod separates it: one more shell instead of one handle fewer."""
+    neck = trimesh.creation.cylinder(radius=2.0, height=20.0, sections=16)
+    for _ in range(4):
+        neck = neck.subdivide()
+    code, out = cli("init", stl(neck))
+    assert code == 0, out
+    cli("select", "mid", "--box", "-3", "-3", "-2", "3", "3", "2")
+    ids = cli("query", "mid", "--limit", "100000")[1]["rows"]
+    code, out = cli("cap-band", "--file", patch([{"vertices": [r[0] for r in ids]}]))
+    assert code == 0, out
+    info = cli("info")[1]
+    assert info["components"] == 2 and info["genus"] == 0
+    assert cli("validate")[0] == 0
+
+
+def test_ear_clip_handles_crescent_and_rejects_figure_eight() -> None:
+    """Caps follow non-convex loops exactly and refuse loops that overlap themselves."""
+    from types import SimpleNamespace
+
+    from meshctl.core.edits import _ear_clip, _ItemError
+
+    t = np.linspace(0, np.pi, 12)
+    outer = np.column_stack([np.cos(t), np.sin(t)])
+    inner = 0.6 * outer[::-1]
+    ring = np.vstack([outer, inner])  # crescent: centroid lies outside the shape
+    ed = SimpleNamespace(V=np.column_stack([ring, 0.01 * ring[:, 0] ** 2]))
+    loop = list(range(len(ring)))
+    tris = _ear_clip(ed, loop)  # type: ignore[arg-type]
+    assert len(tris) == len(loop) - 2
+
+    def signed(a: int, b: int, c: int) -> float:
+        (x0, y0), (x1, y1), (x2, y2) = ring[a], ring[b], ring[c]
+        return 0.5 * ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0))
+
+    areas = [signed(*t) for t in tris]
+    assert all(a > 0 for a in areas)  # same winding as the (counter-clockwise) loop
+    assert sum(areas) == pytest.approx(0.5 * np.pi * (1 - 0.36), rel=0.05)
+    s = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+    eight = SimpleNamespace(V=np.column_stack([np.sin(2 * s), np.sin(s), 0 * s]))
+    with pytest.raises(_ItemError) as exc:
+        _ear_clip(eight, list(range(16)))  # type: ignore[arg-type]
+    assert exc.value.details["reason"] == "cap_not_simple"

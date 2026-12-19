@@ -1,4 +1,5 @@
-"""The entire editing surface: batched vertex moves and three manifold-preserving edge ops.
+"""The entire editing surface: batched vertex moves, three manifold-preserving edge ops and one
+topology op (``cap-band``) that removes a handle.
 
 Every batch is applied to a copy of the head mesh, run through the validity gate and committed
 as one new revision only if the result is valid. New coordinates are rounded to float32
@@ -102,11 +103,30 @@ class FlipItem(_EdgeItem):
     """``{"v1", "v2"}``: replace diagonal (v1, v2) by the one joining the opposite vertices."""
 
 
+class CapBandItem(_Item):
+    """``{"vertices": [ids]}``: the faces whose three corners are all listed form the band.
+
+    The band must be a ring (connected, Euler characteristic 0, two vertex-disjoint simple
+    boundary loops). It is deleted with its interior vertices and each loop is closed by an
+    ear-clipped triangulation in the loop's best-fit plane (no new vertices).
+    """
+
+    vertices: list[int]
+
+    @field_validator("vertices")
+    @classmethod
+    def _enough(cls, v: list[int]) -> list[int]:
+        if len(set(v)) < 6:
+            raise ValueError("a band needs at least 6 distinct vertices")
+        return v
+
+
 ITEM_MODELS: dict[str, type[_Item]] = {
     "move": MoveItem,
     "split-edge": SplitItem,
     "collapse-edge": CollapseItem,
     "flip-edge": FlipItem,
+    "cap-band": CapBandItem,
 }
 
 
@@ -525,11 +545,224 @@ def apply_flip(mesh: Mesh, items: list[FlipItem]) -> EditOutcome:
     )
 
 
+# --------------------------------------------------------------------------- cap-band
+
+
+def _band_loops(ed: TopoEditor, band: list[int]) -> list[list[tuple[int, int]]]:
+    """Boundary loops of a face set as ordered directed edges (as they run in band faces)."""
+    half = set()
+    for f in band:
+        t = [int(x) for x in ed.F[f]]
+        half.update((t[k], t[(k + 1) % 3]) for k in range(3))
+    boundary = [(a, b) for a, b in half if (b, a) not in half]
+    out_of: dict[int, list[tuple[int, int]]] = {}
+    for e in boundary:
+        out_of.setdefault(e[0], []).append(e)
+    if any(len(v) > 1 for v in out_of.values()):
+        raise _ItemError(
+            "band boundary touches itself at a vertex (pinched), so it is not a ring",
+            reason="not_an_annulus",
+        )
+    loops, seen = [], set()
+    for start in boundary:
+        if start in seen:
+            continue
+        loop, e = [], start
+        while e not in seen:
+            seen.add(e)
+            loop.append(e)
+            e = out_of[e[1]][0]
+        loops.append(loop)
+    return loops
+
+
+def _segments_cross(p: FloatArray) -> bool:
+    """Whether any two non-adjacent edges of closed 2D polygon ``p`` intersect."""
+    n = len(p)
+    a, b = p, np.roll(p, -1, axis=0)
+    d = b - a
+    for k in range(n):
+        j = np.arange(k + 2, n if k else n - 1)
+        if not len(j):
+            continue
+        c1 = d[k, 0] * (a[j, 1] - a[k, 1]) - d[k, 1] * (a[j, 0] - a[k, 0])
+        c2 = d[k, 0] * (b[j, 1] - a[k, 1]) - d[k, 1] * (b[j, 0] - a[k, 0])
+        c3 = d[j, 0] * (a[k, 1] - a[j, 1]) - d[j, 1] * (a[k, 0] - a[j, 0])
+        c4 = d[j, 0] * (b[k, 1] - a[j, 1]) - d[j, 1] * (b[k, 0] - a[j, 0])
+        if np.any((c1 * c2 <= 0) & (c3 * c4 <= 0)):
+            return True
+    return False
+
+
+def _ear_clip(ed: TopoEditor, loop: list[int]) -> list[tuple[int, int, int]]:
+    """Triangulate a closed vertex loop in its best-fit plane, keeping the loop's direction.
+
+    Ears are clipped best-first (largest smallest angle) to avoid slivers.
+    """
+    pts = ed.V[loop]
+    centred = pts - pts.mean(axis=0)
+    axes = np.linalg.svd(centred, full_matrices=False)[2]
+    p2 = centred @ axes[:2].T
+    area2 = float(np.sum(p2[:, 0] * np.roll(p2[:, 1], -1) - np.roll(p2[:, 0], -1) * p2[:, 1]))
+    if area2 == 0 or _segments_cross(p2):
+        raise _ItemError(
+            "a boundary loop overlaps itself in its best-fit plane, so it cannot be capped flat; "
+            "choose a band that cuts the tunnel or pillar more squarely",
+            reason="cap_not_simple",
+            loop_length=len(loop),
+        )
+    sign = 1.0 if area2 > 0 else -1.0
+    idx = list(range(len(loop)))
+    tris: list[tuple[int, int, int]] = []
+
+    def corner(i: int) -> tuple[FloatArray, FloatArray, FloatArray]:
+        k = idx.index(i)
+        return p2[idx[k - 1]], p2[i], p2[idx[(k + 1) % len(idx)]]
+
+    def is_ear(i: int) -> bool:
+        a, b, c = corner(i)
+        if sign * ((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])) <= 0:
+            return False
+        k = idx.index(i)
+        others = [j for j in idx if j not in (idx[k - 1], i, idx[(k + 1) % len(idx)])]
+        if not others:
+            return True
+        q = p2[others]
+        d1 = (b[0] - a[0]) * (q[:, 1] - a[1]) - (b[1] - a[1]) * (q[:, 0] - a[0])
+        d2 = (c[0] - b[0]) * (q[:, 1] - b[1]) - (c[1] - b[1]) * (q[:, 0] - b[0])
+        d3 = (a[0] - c[0]) * (q[:, 1] - c[1]) - (a[1] - c[1]) * (q[:, 0] - c[0])
+        inside = (sign * d1 >= 0) & (sign * d2 >= 0) & (sign * d3 >= 0)
+        return not inside.any()
+
+    def quality(i: int) -> float:
+        a, b, c = corner(i)
+        angles = []
+        for u, v, w in ((a, b, c), (b, c, a), (c, a, b)):
+            e1, e2 = v - u, w - u
+            cosang = float(e1 @ e2) / (float(np.hypot(*e1) * np.hypot(*e2)) or 1.0)
+            angles.append(np.arccos(np.clip(cosang, -1.0, 1.0)))
+        return min(angles)
+
+    while len(idx) > 3:
+        ears = [i for i in idx if is_ear(i)]
+        if not ears:
+            raise _ItemError(
+                "could not triangulate a boundary loop",
+                reason="cap_not_simple",
+                loop_length=len(loop),
+            )
+        best = max(ears, key=quality)
+        k = idx.index(best)
+        tris.append((loop[idx[k - 1]], loop[best], loop[idx[(k + 1) % len(idx)]]))
+        idx.pop(k)
+    tris.append((loop[idx[0]], loop[idx[1]], loop[idx[2]]))
+    return tris
+
+
+def _cap_band(ed: TopoEditor, i: int, it: CapBandItem) -> dict[str, Any]:
+    vset = set(it.vertices)
+    for v in sorted(vset):
+        ed.check_vertex(v)
+    band = sorted({f for v in vset for f in ed.vf(v) if all(int(x) in vset for x in ed.F[f])})
+    if not band:
+        raise _ItemError("no face has all three corners in the list", reason="not_an_annulus")
+    # connectivity over shared edges
+    by_edge: dict[tuple[int, int], list[int]] = {}
+    for f in band:
+        t = [int(x) for x in ed.F[f]]
+        for k in range(3):
+            a, b = t[k], t[(k + 1) % 3]
+            by_edge.setdefault((min(a, b), max(a, b)), []).append(f)
+    adj: dict[int, list[int]] = {f: [] for f in band}
+    for fs in by_edge.values():
+        if len(fs) == 2:
+            adj[fs[0]].append(fs[1])
+            adj[fs[1]].append(fs[0])
+    stack, reached = [band[0]], {band[0]}
+    while stack:
+        for g in adj[stack.pop()]:
+            if g not in reached:
+                reached.add(g)
+                stack.append(g)
+    band_v = {int(x) for f in band for x in ed.F[f]}
+    chi = len(band_v) - len(by_edge) + len(band)
+    loops = _band_loops(ed, band)
+    if len(reached) != len(band) or chi != 0 or len(loops) != 2:
+        raise _ItemError(
+            f"band of {len(band)} faces is not a ring: {len(loops)} boundary loop(s), Euler "
+            f"characteristic {chi}, {'connected' if len(reached) == len(band) else 'disconnected'}"
+            " (need 2 loops, 0, connected)",
+            reason="not_an_annulus",
+            faces=len(band),
+            loops=len(loops),
+            euler=chi,
+        )
+    loop_v = [{a for a, _ in lp} for lp in loops]
+    if loop_v[0] & loop_v[1]:
+        raise _ItemError(
+            "the two boundary loops share a vertex; widen the band",
+            reason="band_too_thin",
+            shared=sorted(loop_v[0] & loop_v[1]),
+        )
+    caps = [_ear_clip(ed, [a for a, _ in lp]) for lp in loops]
+    for tri in (t for cap in caps for t in cap):
+        if _is_degenerate(ed.V[list(tri)]):
+            raise _ItemError(
+                f"cap face {list(tri)} would be degenerate", reason="degenerate", face=list(tri)
+            )
+    for f in band:
+        ed.kill_face(f)
+    interior = sorted(band_v - loop_v[0] - loop_v[1])
+    for v in interior:
+        ed.vert_alive[v] = False
+        ed.removed_by[v] = i
+    for tri in (t for cap in caps for t in cap):
+        ed.add_face(tri)
+    return {
+        "faces": len(band),
+        "loops": [len(lp) for lp in loops],
+        "cap_faces": sum(len(c) for c in caps),
+        "removed": interior,
+        "touched": loop_v[0] | loop_v[1],
+    }
+
+
+def apply_cap_band(mesh: Mesh, items: list[CapBandItem]) -> EditOutcome:
+    """Cut each ring-shaped band out and cap both openings (IDs refer to pre-batch numbering)."""
+    capacity = sum(len(set(it.vertices)) for it in items)
+    ed = TopoEditor(mesh, extra_vertices=0, extra_faces=2 * capacity)
+    res = _run_items(ed, items, _cap_band)
+    out, changed, old_to_new = ed.finish()
+    if old_to_new is None:
+        old_to_new = np.arange(out.n_vertices, dtype=np.int64)
+    info: dict[str, Any] = {
+        "capped": [
+            {"band_faces": r["faces"], "loop_lengths": r["loops"], "cap_faces": r["cap_faces"]}
+            for r in res
+        ],
+        "removed_ids": sorted(v for r in res for v in r["removed"]),
+        "remap": _remap_runs(old_to_new),
+        "remap_rule": "new_id = old_id + shift for old IDs in [old_from, old_to]; "
+        "IDs not listed are unchanged; removed IDs no longer exist",
+        "note": "each band raises the Euler characteristic by 2: one handle fewer, or one more "
+        "shell if the band separated the surface",
+    }
+    return EditOutcome(
+        mesh=out,
+        affected_faces=changed,
+        topology_changed=True,
+        ids_remapped=bool(info["removed_ids"]),
+        info=info,
+        item_vertices=[{int(old_to_new[v]) for v in r["touched"]} for r in res],
+    )
+
+
 APPLY = {
     "move": apply_move,
     "split-edge": apply_split,
     "collapse-edge": apply_collapse,
     "flip-edge": apply_flip,
+    "cap-band": apply_cap_band,
 }
 
 

@@ -162,6 +162,8 @@ def _summary(meta: Any) -> str:
         return f"collapsed {len(res.get('collapsed', []))} edges (IDs remapped)"
     if meta.command == "flip-edge":
         return f"flipped {len(res.get('flipped', []))} edges"
+    if meta.command == "cap-band":
+        return f"capped {len(res.get('capped', []))} bands (topology changed)"
     return meta.command
 
 
@@ -337,7 +339,7 @@ def query(ws: Workspace, name: str, limit: int = 300, with_edges: bool = False) 
 
 
 def edit(ws: Workspace, kind: str, raw: Any, full_check: bool = False) -> dict[str, Any]:
-    """Apply one batch of ``move``/``split-edge``/``collapse-edge``/``flip-edge``."""
+    """Apply one batch of ``move``/``split-edge``/``collapse-edge``/``flip-edge``/``cap-band``."""
     return run_edit(ws, kind, raw, full_check)
 
 

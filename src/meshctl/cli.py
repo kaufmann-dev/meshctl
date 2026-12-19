@@ -599,3 +599,17 @@ def flip_edge(
 ) -> None:
     """Batch edge flips: [{"v1": 12, "v2": 15}]."""
     _edit("flip-edge", ctx, file, stdin, full_check, json_out)
+
+
+@app.command("cap-band")
+@handled
+def cap_band(
+    ctx: typer.Context,
+    file: FileOpt = None,
+    stdin: StdinOpt = False,
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Remove a handle: [{"vertices": [ids]}]; the ring of faces on those vertices is cut out
+    and both openings are capped (plugs a tunnel or cuts a pillar)."""
+    _edit("cap-band", ctx, file, stdin, full_check, json_out)
