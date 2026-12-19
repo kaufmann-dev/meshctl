@@ -37,6 +37,10 @@ OutOpt = Annotated[Path | None, typer.Option("--output", "-o", help="Output PNG 
 FileOpt = Annotated[Path | None, typer.Option("--file", "-f", help="JSON patch file.")]
 StdinOpt = Annotated[bool, typer.Option("--stdin", help="Read the JSON patch from stdin.")]
 FullOpt = Annotated[bool, typer.Option("--full-check", help="Validate the whole mesh.")]
+ClipOpt = Annotated[
+    float | None,
+    typer.Option(help="Show only faces within this distance of the focus point (cutaway)."),
+]
 
 
 class Mode(StrEnum):
@@ -330,6 +334,7 @@ def render(
     size: Annotated[int | None, typer.Option(help="Tile size in pixels.")] = None,
     ticks: Annotated[bool, typer.Option("--ticks", help="Pixel-coordinate ticks.")] = False,
     perspective: Annotated[bool, typer.Option("--perspective", help="Perspective camera.")] = False,
+    clip: ClipOpt = None,
     rev: RevOpt = None,
     output: OutOpt = None,
     json_out: JsonOpt = False,
@@ -350,6 +355,7 @@ def render(
             size=size,
             ticks=ticks,
             perspective=perspective,
+            clip=clip,
             rev=rev,
             output=output,
         ),
@@ -394,6 +400,7 @@ def render_ids(
     azimuth: Annotated[float | None, typer.Option()] = None,
     elevation: Annotated[float | None, typer.Option()] = None,
     size: Annotated[int, typer.Option(help="Image size in pixels.")] = 1024,
+    clip: ClipOpt = None,
     rev: RevOpt = None,
     output: OutOpt = None,
     json_out: JsonOpt = False,
@@ -407,6 +414,7 @@ def render_ids(
             azimuth=azimuth,
             elevation=elevation,
             size=size,
+            clip=clip,
             rev=rev,
             output=output,
         ),

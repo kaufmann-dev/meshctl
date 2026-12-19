@@ -18,6 +18,8 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
 6. Inspect:
    - `meshctl render --view orbit --selection NAME`: 3x3 views tilted around the region.
    - `meshctl render-ids NAME`: wireframe with each visible vertex ID labelled (≤ 200).
+   - Hidden regions (teeth inside a closed jaw, cavities): add `--clip R` to `render` or
+     `render-ids` to draw only faces within R of the target/selection; `pick` honours it.
    - `meshctl query NAME --with-edges --json`: exact coordinates, normals and 1-ring
      neighbour IDs (every `v1`-`v2` pair there is an edge you can split, collapse or flip).
    - `meshctl slice --axis x --selection NAME --extent 20`: exact 2D profile (pickable).

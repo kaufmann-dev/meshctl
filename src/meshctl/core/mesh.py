@@ -71,6 +71,14 @@ class Mesh:
         """Deep copy."""
         return Mesh(self.vertices.copy(), self.faces.copy())
 
+    def submesh(self, face_ids: IntArray) -> tuple[Mesh, IntArray]:
+        """Compact mesh of ``face_ids`` plus the original ID of each of its vertices."""
+        f = self.faces[face_ids]
+        used, inverse = np.unique(f, return_inverse=True)
+        return Mesh(self.vertices[used], inverse.reshape(f.shape).astype(np.int32)), used.astype(
+            np.int64
+        )
+
     def triangles(self, face_ids: IntArray | None = None) -> FloatArray:
         """Corner coordinates ``(k, 3, 3)`` of all or selected faces."""
         f = self.faces if face_ids is None else self.faces[face_ids]

@@ -382,6 +382,27 @@ def _focus(
     return 0.5 * (lo + hi), None, 0.5 * diag, None
 
 
+def _clip_faces(mesh: Mesh, center: FloatArray, radius: float) -> IntArray:
+    """Faces whose centroid lies within ``radius`` of ``center`` (the ``--clip`` rule)."""
+    c = mesh.vertices[mesh.faces].mean(axis=1)
+    return np.flatnonzero(((c - center) ** 2).sum(axis=1) <= radius * radius)
+
+
+def _clipped(
+    mesh: Mesh, center: FloatArray, clip: float | None
+) -> tuple[Mesh, IntArray | None, IntArray | None]:
+    """``(view mesh, kept face IDs, original vertex IDs)``; the whole mesh when not clipping."""
+    if clip is None:
+        return mesh, None, None
+    if not clip > 0:
+        raise UsageError("--clip must be positive")
+    keep = _clip_faces(mesh, center, clip)
+    if len(keep) == 0:
+        raise UsageError(f"no faces within --clip {clip:g} of the focus point")
+    sub, vids = mesh.submesh(keep)
+    return sub, keep, vids
+
+
 def render(
     ws: Workspace,
     *,
@@ -397,10 +418,15 @@ def render(
     size: int | None = None,
     ticks: bool = False,
     perspective: bool = False,
+    clip: float | None = None,
     rev: int | None = None,
     output: Path | None = None,
 ) -> dict[str, Any]:
-    """Render a contact sheet or single view to PNG plus a pickable sidecar JSON."""
+    """Render a contact sheet or single view to PNG plus a pickable sidecar JSON.
+
+    ``clip`` keeps only faces within that distance of the focus point (target, selection
+    centroid or mesh centre), cutting away whatever would hide the region.
+    """
     r = ws.resolve(rev)
     mesh = ws.load(r)
     units = ws.config().units
@@ -409,6 +435,7 @@ def render(
     if perspective and view == "overview":
         raise UsageError("overview sheets are orthographic; use --view view or orbit")
     center, normal, natural, ids = _focus(ws, mesh, r, selection, target)
+    view_mesh, keep, vids = _clipped(mesh, center, clip)
 
     style = rnd.Style(flat=mode == "flat", wire=mode == "wire")
     legend = None
@@ -435,6 +462,15 @@ def render(
         )
         legend = rnd.Legend(vmax=vmax, caption=caption, units=units)
         extra = {"against": against, "method": method, "max_abs_deviation": vmax}
+    if clip is not None and keep is not None and vids is not None:
+        if style.face_rgb is not None:
+            style.face_rgb = style.face_rgb[keep]
+        if style.vertex_rgb is not None:
+            style.vertex_rgb = style.vertex_rgb[vids]
+        if style.points is not None:
+            inside = ((style.points - center) ** 2).sum(axis=1) <= clip * clip
+            style.points = style.points[inside]
+        extra["clip"] = {"center": center.tolist(), "radius": clip}
 
     if azimuth is not None or elevation is not None:
         az, el = azimuth or 0.0, elevation or 0.0
@@ -449,23 +485,32 @@ def render(
 
     if view == "overview":
         tile = size or 512
-        cams = rnd.overview_cameras(mesh, tile)
+        cams = rnd.overview_cameras(view_mesh, tile)
         cols = 3
     elif view == "orbit":
         tile = size or 384
         cams = rnd.orbit_cameras(
-            mesh, center, az, el, half_height_for(half, tile, tile), tile, not perspective
+            view_mesh, center, az, el, half_height_for(half, tile, tile), tile, not perspective
         )
         cols = 3
     else:
         tile = size or 800
         cams = rnd.single_camera(
-            mesh, center, az, el, half_height_for(half, tile, tile), tile, tile, not perspective
+            view_mesh,
+            center,
+            az,
+            el,
+            half_height_for(half, tile, tile),
+            tile,
+            tile,
+            not perspective,
         )
         cols = 1
-    tiles = rnd.render_tiles(mesh, cams, style)
-    header = f"meshctl rev {r} | {mode} | {view}" + (
-        f" | selection {selection}" if selection else ""
+    tiles = rnd.render_tiles(view_mesh, cams, style)
+    header = (
+        f"meshctl rev {r} | {mode} | {view}"
+        + (f" | selection {selection}" if selection else "")
+        + (f" | clip {clip:g} {units}" if clip is not None else "")
     )
     image, viewports = rnd.compose(tiles, cols, header, units, ticks, legend)
     path = _output_path(ws, output, f"{view}-{mode}-r{r}")
@@ -507,10 +552,14 @@ def render_ids(
     azimuth: float | None = None,
     elevation: float | None = None,
     size: int = 1024,
+    clip: float | None = None,
     rev: int | None = None,
     output: Path | None = None,
 ) -> dict[str, Any]:
-    """Zoomed wireframe of a small selection with each visible vertex labelled by ID."""
+    """Zoomed wireframe of a small selection with each visible vertex labelled by ID.
+
+    ``clip`` keeps only faces within that distance of the selection centroid.
+    """
     r = ws.resolve(rev)
     mesh = ws.load(r)
     _, ids = sel_mod.resolve_ids(ws, name, r)
@@ -532,11 +581,13 @@ def render_ids(
     fids = mesh.faces_touching(ids)
     ring = mesh.faces[fids]
     elen = np.linalg.norm(mesh.vertices[ring] - mesh.vertices[np.roll(ring, 1, axis=1)], axis=2)
-    clr = rnd.clearance(mesh, pts.mean(axis=0))
+    center = pts.mean(axis=0)
+    view_mesh, _, _ = _clipped(mesh, center, clip)
+    clr = rnd.clearance(view_mesh, center)
     cam = fit_camera(pts, to_cam, up, size, size, clr, margin=0.35)
     cam.parallel_scale = max(cam.parallel_scale, 2.5 * float(elen.mean()))
     tiles = rnd.render_tiles(
-        mesh,
+        view_mesh,
         [("ids", f"selection {name}: {len(ids)} vertices", cam)],
         rnd.Style(wire=True),
         want_depth=True,
@@ -579,6 +630,7 @@ def render_ids(
             "view": "render-ids",
             "units": ws.config().units,
             "selection": name,
+            **({"clip": {"center": center.tolist(), "radius": clip}} if clip is not None else {}),
             "tiles": rnd.tiles_sidecar(tiles, viewports),
             "labels": labels,
         },
@@ -808,7 +860,13 @@ def pick(ws: Workspace, meta_path: Path, coords: list[float]) -> dict[str, Any]:
                 }
             )
         return out
-    caster = RayCaster(mesh.vertices, mesh.faces)
+    clip = meta.get("clip")
+    faces = (
+        np.arange(mesh.n_faces)
+        if clip is None
+        else _clip_faces(mesh, np.array(clip["center"]), float(clip["radius"]))
+    )
+    caster = RayCaster(mesh.vertices, mesh.faces[faces])
     for u, v in pixels:
         tile = next(
             (
@@ -831,6 +889,7 @@ def pick(ws: Workspace, meta_path: Path, coords: list[float]) -> dict[str, Any]:
             out["picks"].append({**entry, "hit": False, "reason": "background"})
             continue
         t, face = hit
+        face = int(faces[face])
         point = origin + t * direction
         out["picks"].append(
             {

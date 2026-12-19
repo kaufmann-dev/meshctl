@@ -117,6 +117,25 @@ def test_pick_perspective_and_background(cli, stl, tmp_path: Path) -> None:
     assert res["picks"][2]["reason"] == "outside every tile"
 
 
+def test_clip_cuts_away_occluders_and_pick_follows(cli, stl, tmp_path: Path) -> None:
+    """Viewed from -Y, a clip around the far (+Y) cap shows that cap instead of the near side."""
+    cli("init", stl(icosphere(radius=10.0, subdivisions=3)))
+    view = ["--view", "view", "--target", "0", "10", "0", "--azimuth", "0", "--elevation", "0"]
+    code, out = cli("render", *view, "--clip", "4", "--size", "200", "--radius", "6")
+    assert code == 0 and out["clip"] == {"center": [0.0, 10.0, 0.0], "radius": 4.0}
+    tile = out["tiles"][0]
+    x0, y0, w, h = tile["viewport"]
+    ws = ws_of(tmp_path)
+    res = api.pick(ws, Path(out["meta"]), [x0 + w / 2, y0 + h / 2, x0 + 2, y0 + 2])
+    hit, corner = res["picks"]
+    assert hit["hit"] and hit["point"][1] > 9.0  # far cap, not the near side at y = -10
+    mesh = ws.load()
+    assert np.linalg.norm(mesh.vertices[mesh.faces[hit["face"]]].mean(axis=0) - [0, 10, 0]) <= 4
+    assert corner["reason"] == "background"  # everything outside the clip sphere is gone
+    code, out = cli("render", *view, "--clip", "0.01")
+    assert code == 2 and "no faces within" in out["error"]["message"]
+
+
 def test_vtk_tiles_match_ray_caster() -> None:
     """What VTK draws in every tile (RGB and depth) agrees with the camera model `pick` inverts.
 

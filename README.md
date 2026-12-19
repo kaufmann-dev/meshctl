@@ -59,19 +59,19 @@ Add `--json` to any command for compact JSON on stdout (`{"ok": true, ...}` or
 
 ## Commands
 
-| Command                                                 | Purpose                                                                         |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `init <in.stl>`                                         | Weld, validate (reject invalid input) and create revision 0                     |
-| `info`, `validate`                                      | Mesh summary; full validity gate with failing element IDs                       |
-| `log`, `undo`, `redo`, `checkout <rev>`, `diff <a> <b>` | History and revision comparison                                                 |
-| `render`                                                | `--mode clay\|wire\|flat\|selection\|diff`, `--view overview\|orbit\|view`      |
-| `pick <meta.json> U V [U V ...]`                        | Pixels of a render or slice back to 3D point, face, vertex and normal           |
-| `render-ids <selection>`                                | Labelled vertex IDs for a small selection (default cap 200)                     |
-| `slice --axis x\|y\|z` or `--normal NX NY NZ`           | 2D cross-section through `--through X Y Z` or `--selection`                     |
-| `select <name>`, `selections`                           | `--sphere`, `--box`, `--ids`, `--all`, `--rerun`; `--mode`, `--expand-rings`    |
-| `query <name>`                                          | `(id, x, y, z, nx, ny, nz)` table, `--with-edges`, default cap 300 (`--limit`)  |
-| `move`, `split-edge`, `collapse-edge`, `flip-edge`      | JSON batches via `--file` or `--stdin`; `--full-check` validates the whole mesh |
-| `export <out.stl>`                                      | Re-validate and write binary STL (`--ascii` optional)                           |
+| Command                                                 | Purpose                                                                                          |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `init <in.stl>`                                         | Weld, validate (reject invalid input) and create revision 0                                      |
+| `info`, `validate`                                      | Mesh summary; full validity gate with failing element IDs                                        |
+| `log`, `undo`, `redo`, `checkout <rev>`, `diff <a> <b>` | History and revision comparison                                                                  |
+| `render`                                                | `--mode clay\|wire\|flat\|selection\|diff`, `--view overview\|orbit\|view`, `--clip R` (cutaway) |
+| `pick <meta.json> U V [U V ...]`                        | Pixels of a render or slice back to 3D point, face, vertex and normal                            |
+| `render-ids <selection>`                                | Labelled vertex IDs for a small selection (default cap 200; `--clip R` too)                      |
+| `slice --axis x\|y\|z` or `--normal NX NY NZ`           | 2D cross-section through `--through X Y Z` or `--selection`                                      |
+| `select <name>`, `selections`                           | `--sphere`, `--box`, `--ids`, `--all`, `--rerun`; `--mode`, `--expand-rings`                     |
+| `query <name>`                                          | `(id, x, y, z, nx, ny, nz)` table, `--with-edges`, default cap 300 (`--limit`)                   |
+| `move`, `split-edge`, `collapse-edge`, `flip-edge`      | JSON batches via `--file` or `--stdin`; `--full-check` validates the whole mesh                  |
+| `export <out.stl>`                                      | Re-validate and write binary STL (`--ascii` optional)                                            |
 
 Run `meshctl <command> --help` for every option. Edit formats and the recommended loop are in
 the [agent guide][agent].
