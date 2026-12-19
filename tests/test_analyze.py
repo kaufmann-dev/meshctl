@@ -33,6 +33,13 @@ def test_find_handles_on_torus_sphere_and_two_tori(cli, stl) -> None:
     code, out = cli("find", "handles", "--sphere", "40", "0", "0", "15")
     assert out["count"] == 1 and out["items"][0]["centroid"][0] > 20
 
+    thin = trimesh.util.concatenate([torus(), _moved(torus(minor=1.0), 40)])
+    cli("init", stl(thin, "thin"), "--force")
+    code, out = cli("find", "handles", "--max-girth", "10")
+    assert out["count"] == 1 and out["items"][0]["girth"] < 10 < 2 * np.pi * 3
+    code, out = cli("find", "pockets", "--max-girth", "10")
+    assert code == 2
+
 
 def test_find_pockets_locates_the_slit_as_a_disc(cli, stl) -> None:
     cli("init", stl(slit_sphere()))

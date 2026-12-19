@@ -48,14 +48,14 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
 `find.KIND.*` selections. These selections follow later edits like any other but cannot be
 `--rerun`: run the find again.
 
-| Kind      | Finds                                                             | Item fields                                                            | Options (default)        |
-| --------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------ |
-| `shells`  | Every connected shell; debris (< 1 % of the largest volume) first | `vertex`, `volume`, `area`, `gap` (to the nearest shell), `debris`     | `--min-volume`           |
-| `handles` | One band of faces per tunnel (genus), narrowest first             | `girth`, `loop_lengths`, `separates` (removing it splits the shell)    | `--max-length` (20)      |
-| `pockets` | Walls and floor of slits narrower than the width, largest first   | `area`, `min_width`, `depth`, `rim_length`, `disc` (one rim, no holes) | `--width` (1)            |
-| `thin`    | Walls thinner than the minimum, largest area first                | `area`, `min_thickness`                                                | `--min` (0.8)            |
-| `slivers` | Faces with a tiny angle (or a short edge), grouped                | `sliver_faces`, `min_angle`, `min_edge`                                | `--angle` (10), `--edge` |
-| `creases` | Chains of edges whose faces meet sharply, longest first           | `edges`, `length`, `max_angle`                                         | `--angle` (60)           |
+| Kind      | Finds                                                             | Item fields                                                            | Options (default)                  |
+| --------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------- |
+| `shells`  | Every connected shell; debris (< 1 % of the largest volume) first | `vertex`, `volume`, `area`, `gap` (to the nearest shell), `debris`     | `--min-volume`                     |
+| `handles` | One band of faces per tunnel (genus), narrowest first             | `girth`, `loop_lengths`, `separates` (removing it splits the shell)    | `--max-length` (20), `--max-girth` |
+| `pockets` | Walls and floor of slits narrower than the width, largest first   | `area`, `min_width`, `depth`, `rim_length`, `disc` (one rim, no holes) | `--width` (1)                      |
+| `thin`    | Walls thinner than the minimum, largest area first                | `area`, `min_thickness`                                                | `--min` (0.8)                      |
+| `slivers` | Faces with a tiny angle (or a short edge), grouped                | `sliver_faces`, `min_angle`, `min_edge`                                | `--angle` (10), `--edge`           |
+| `creases` | Chains of edges whose faces meet sharply, longest first           | `edges`, `length`, `max_angle`                                         | `--angle` (60)                     |
 
 Every item also has `centroid`, `bbox`, `faces` and, except shells, `selection` and `vertices`.
 A pocket's `area`, `depth`, `rim_length` and `disc` describe the region `fill-pocket` replaces
@@ -135,6 +135,9 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
 - **Hole in a tooth or bone (dead end)**: `find pockets --sphere X Y Z R` → `fill-pocket -s
   find.pockets.1`. A pocket that is not a `disc` hides a tunnel: `find handles --within
   find.pockets.N`, `close-handle` each band, then `find pockets` again.
+- **Micro-tunnels (scan noise)**: `find handles --sphere <the region> --max-girth 1`, then
+  `close-handle -s find.handles.1` and find again (IDs change) until none is left. Keep the
+  sphere on the region: a sub-millimetre canal elsewhere may be a foramen.
 - **Hole through a thin plate (see-through)**: it is a handle: `find handles --sphere ...` →
   `close-handle -s find.handles.N` (one patch on each side of the plate).
 - **Separate two parts (e.g. the mandible)**: seeds must be large and reach close to every

@@ -114,3 +114,20 @@ def test_finish_refuses_to_drop_a_large_loose_piece() -> None:
         contacts.finish(mesh, cut, np.array([0, 1, 16]), np.array([8, 9]), 0.0, 0.1)
     assert err.value.details["reason"] == "loose_pieces"
     assert err.value.details["pieces"][0]["volume"] == pytest.approx(1.0)
+
+
+def test_slab_swallows_a_membrane_left_against_a_pocket() -> None:
+    from meshctl.core import mr
+
+    vx = 0.05
+    part = np.full((24, 24, 52), 2, dtype=np.int8)
+    part[:, :, :20] = 1  # A below B: interface at z = 1.0
+    part[:, :, 26:29] = 0  # a pocket leaving a 0.2 wall of B above the slab
+    zone = contacts.Zone(np.zeros(3), (np.array(part.shape) - 1) * vx, 1)
+    zc = contacts.ZoneCut(zone, vx, part > 0, part, {})
+    slab = zc.slab(0.2)
+    assert slab is not None
+    probe = np.array([[0.6, 0.6, 24.5 * vx], [0.6, 0.6, 1.0], [0.6, 0.6, 34.0 * vx]])
+    inside = mr.signed_distances(slab, probe) < 0
+    # the membrane between slab and pocket is cut away with the slab; bone beyond stays
+    assert inside.tolist() == [True, True, False]

@@ -288,6 +288,21 @@ class ZoneCut:
         part[change] = 3 - label
         return int(change.sum())
 
+    def _membranes(self, slab: np.ndarray, gap: float) -> np.ndarray:
+        """Signed distance (negative inside) to the bone the slab would leave thinner than
+        ``gap`` against air, together with that air (a closing of slab-or-air, kept within a
+        gap of the slab). A cut passing beside a pocket would otherwise leave its wall as a
+        membrane, often thinner than a voxel, that tears into tiny tunnels. The region ends in
+        the air beyond each membrane, so no thicker bone is touched."""
+        voxel = self.voxel
+        r = gap / 2 / voxel + 0.5
+        open_ = slab | ~self.solid
+        closed = _edt(_edt(~open_) <= r) > r
+        region = closed & (_edt(~slab) <= gap / voxel + 1) & ~slab
+        if not region.any():
+            return np.full(slab.shape, np.inf, dtype=np.float32)
+        return _signed(region, voxel)
+
     def slab(self, gap: float) -> Any | None:
         """The closed slab cutting every A/B bridge of the zone with ``gap`` clearance."""
         from . import mr
@@ -306,6 +321,7 @@ class ZoneCut:
         air = _edt(~self.solid) * voxel
         field = np.maximum(np.abs(phi) - gap / 2, np.maximum(near - (gap + reach), air - reach))
         del phi, air, near
+        field = np.minimum(field, self._membranes(field < 0, gap))
         # clip to the zone, two voxels in from its walls
         walls = [np.minimum(np.arange(n), n - 1 - np.arange(n)) for n in part.shape]
         inset = np.minimum(

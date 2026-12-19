@@ -1206,7 +1206,7 @@ def pick(ws: Workspace, meta_path: Path, coords: list[float]) -> dict[str, Any]:
 
 FIND_DEFAULTS: dict[str, dict[str, float | None]] = {
     "shells": {"min_volume": None},
-    "handles": {"max_length": 20.0},
+    "handles": {"max_length": 20.0, "max_girth": None},
     "pockets": {"width": 1.0},
     "thin": {"minimum": 0.8},
     "slivers": {"angle": 10.0, "edge": None},
@@ -1297,6 +1297,8 @@ def find(
     elif kind == "handles":
         assert p["max_length"] is not None
         items = an.find_handles(mesh, _tunnels(ws, rev, mesh, p["max_length"]), restrict)
+        if p["max_girth"] is not None:
+            items = [f for f in items if f.metrics["girth"] <= p["max_girth"]]
     elif kind == "pockets":
         assert p["width"] is not None
         items = an.find_pockets(mesh, _clearance(mesh, p["width"]), p["width"], restrict)

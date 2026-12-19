@@ -787,6 +787,9 @@ def find(
     max_length: Annotated[
         float | None, typer.Option(help="handles: longest tunnel loop (default 20).")
     ] = None,
+    max_girth: Annotated[
+        float | None, typer.Option(help="handles: only tunnels this narrow (girth).")
+    ] = None,
     width: Annotated[float | None, typer.Option(help="pockets: widest gap (default 1).")] = None,
     minimum: Annotated[
         float | None, typer.Option("--min", help="thin: thinnest wall kept (default 0.8).")
@@ -812,6 +815,7 @@ def find(
         within=within,
         sphere=sphere,
         max_length=max_length,
+        max_girth=max_girth,
         width=width,
         minimum=minimum,
         angle=angle,
