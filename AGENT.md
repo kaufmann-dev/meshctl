@@ -142,6 +142,11 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
 - **Needle triangles**: `find slivers --angle 1` → `tidy -s find.slivers.1 --max-error 0.01`,
   find again (IDs change); on `no_change` (a cap on a sharp crease) go on with the next item.
   `remesh` rebuilds at a fixed edge length and leaves new needles along its border.
+- **Burrs after a cut** (knife edges where a slot met the surface at a grazing angle):
+  `find thin --min 0.1 --sphere <the cut>` → `select find.thin.1 --expand-rings 2` →
+  `smooth -s find.thin.1 --max-deviation 0.05`, find again. Smoothing keeps volume, so it
+  cannot thicken a membrane: when an item's `min_thickness` stops rising, go on with the
+  next. Keep the sphere on the cut; thin bone elsewhere is anatomy.
 - **Hole through a thin plate (see-through)**: it is a handle: `find handles --sphere ...` →
   `close-handle -s find.handles.N` (one patch on each side of the plate).
 - **Separate two parts (e.g. the mandible)**: seeds must be large and reach close to every
