@@ -165,6 +165,8 @@ def run_operator(
         "attempts": attempt,
         "genus_delta": genus,
         "shells_delta": shells,
+        # filling adds material, cutting removes it: a handle can be a tunnel or a bridge
+        "volume_delta": float(out.mesh.volume() - parent.volume()),
     }
     if max_deviation is not None:
         worst, vertex = max_surface_deviation(parent, out.mesh, out.touched)
@@ -408,13 +410,23 @@ def separate(
             "toward the contacts (e.g. `select --box` up to the joint space) or raise --margin",
         )
 
-    return run_operator(
+    result = run_operator(
         ws,
         "separate",
         {"seed_a": seed_a, "seed_b": seed_b, "gap": gap, "voxel": step, "margin": margin},
         build,
         full_check=full_check,
     )
+    # the new cut surface and the ring it meets the old surface in: scope for the clean-up
+    # (`find handles --within separate.cut`, `find thin --within separate.cut`)
+    from . import contacts
+
+    child, parent = ws.load(result["revision"]), ws.load(result["parent"])
+    new = np.flatnonzero(contacts.coordinate_map(child.vertices, parent.vertices) < 0)
+    cut = child.ring_expand(new, 1)
+    sel_mod.save(ws, CUT_SELECTION, child, cut, [sel_mod.SelectOp(kind="found")])
+    result["selection"] = CUT_SELECTION
+    return result
 
 
 def coarsen(
@@ -449,6 +461,7 @@ def coarsen(
     )
 
 
+CUT_SELECTION = "separate.cut"
 TIDY_PASSES = 3
 TIDY_RINGS = 2  # a needle is reshaped with its neighbours: the region's border stays put
 

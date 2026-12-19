@@ -8,6 +8,7 @@ import numpy as np
 import trimesh
 from conftest import boolean, cube, drilled_plate, dumbbell, icosphere, slit_sphere, torus
 
+from meshctl.core import selection as sel_mod
 from meshctl.core.workspace import Workspace
 
 
@@ -55,6 +56,7 @@ def test_close_handle_on_torus_and_drilled_plate(cli, stl) -> None:
     code, out = cli("close-handle", "--selection", "find.handles.1")
     assert code == 0, out
     assert out["holes_filled"] == 2
+    assert out["volume_delta"] > 0  # the hole is filled with plate, not the plate cut
     info = cli("info")[1]
     assert info["genus"] == 0 and info["components"] == 1
     assert cli("validate")[0] == 0
@@ -74,7 +76,7 @@ def test_separate_cuts_all_three_necks(cli, stl) -> None:
     assert cli("validate")[0] == 0
 
 
-def test_separate_splits_parts_fused_over_an_area(cli, stl) -> None:
+def test_separate_splits_parts_fused_over_an_area(cli, stl, tmp_path) -> None:
     """Two spheres overlapping in a 6 mm wide disc: no surface loop to patch, cut by volume."""
     b = icosphere(5.0, 4)
     b.apply_translation([8, 0, 0])
@@ -85,6 +87,11 @@ def test_separate_splits_parts_fused_over_an_area(cli, stl) -> None:
     assert code == 0, out
     assert out["shells_delta"] == 1 and out["chips_removed"] == 0
     assert cli("validate")[0] == 0
+    # the cut is saved for the clean-up: only the disc around x = 4 (radius 3)
+    assert out["selection"] == "separate.cut"
+    ws = Workspace.open(tmp_path / ".meshwork")
+    pts = ws.load().vertices[sel_mod.resolve(ws, "separate.cut").ids]
+    assert len(pts) and 3 < pts[:, 0].min() and pts[:, 0].max() < 5 and np.ptp(pts[:, 1]) < 7.5
     code, shells = cli("find", "shells")
     assert [i["debris"] for i in shells["items"]] == [False, False]
     # the parts met at x = 4 (the plane of the fused disc); now 0.3 apart

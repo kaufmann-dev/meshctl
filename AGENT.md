@@ -138,15 +138,18 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
   find.pockets.N`, `close-handle` each band, then `find pockets` again.
 - **Micro-tunnels (scan noise)**: `find handles --sphere <the region> --max-girth 1`, then
   `close-handle -s find.handles.1` and find again (IDs change) until none is left. Keep the
-  sphere on the region: a sub-millimetre canal elsewhere may be a foramen.
+  sphere on the region: a sub-millimetre canal elsewhere may be a foramen. Every operator
+  reports `volume_delta`: a negative one from `close-handle` means the handle was a bridge
+  of material across air that was cut away, not a tunnel filled (`undo` if that material is
+  real). After `separate`, scope this to the cut: `--within separate.cut`.
 - **Needle triangles**: `find slivers --angle 1` → `tidy -s find.slivers.1 --max-error 0.01`,
   find again (IDs change); on `no_change` (a cap on a sharp crease) go on with the next item.
   `remesh` rebuilds at a fixed edge length and leaves new needles along its border.
 - **Burrs after a cut** (knife edges where a slot met the surface at a grazing angle):
-  `find thin --min 0.1 --sphere <the cut>` → `select find.thin.1 --expand-rings 2` →
+  `find thin --min 0.1 --within separate.cut` → `select find.thin.1 --expand-rings 2` →
   `smooth -s find.thin.1 --max-deviation 0.05`, find again. Smoothing keeps volume, so it
   cannot thicken a membrane: when an item's `min_thickness` stops rising, go on with the
-  next. Keep the sphere on the cut; thin bone elsewhere is anatomy.
+  next. Keep it to the cut; thin bone elsewhere is anatomy.
 - **Hole through a thin plate (see-through)**: it is a handle: `find handles --sphere ...` →
   `close-handle -s find.handles.N` (one patch on each side of the plate).
 - **Separate two parts (e.g. the mandible)**: seeds must be large and reach close to every
@@ -168,7 +171,8 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
   seed misses a part or a contact lies outside every zone (grow the seeds, raise `--margin`).
   `loose_pieces`: a seed covers bone of the other part at each listed `bbox` (trim it). It is
   slow (about 12 min on a 1.7M-face skull): run it once,
-  then check the cut with `slice` through each contact.
+  then check the cut with `slice` through each contact. The new cut surface is saved as the
+  selection `separate.cut` for the clean-up below (micro-tunnels, burrs).
 - **Debris**: `find shells` → the `next` command (`delete-shell`). `gap` is the distance to
   the nearest other shell: a fragment floating a few mm away is debris, a part touching
   another (gap ≈ 0) is not. `select NAME --shell X Y Z` selects a whole shell.
