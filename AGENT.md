@@ -40,7 +40,7 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
 | Coordinates | Stored as float32-exact values (what STL holds); outputs print the shortest exact decimals          |
 | Vertex IDs  | Row indices of the current revision; `move` and `flip-edge` keep them; `split-edge` appends new IDs |
 | Collapses   | Compact IDs: read `removed_ids` and `remap` in the result, then re-query                            |
-| Selections  | Go stale when IDs are renumbered (collapse, or switching branches): run `select NAME --rerun`       |
+| Selections  | Follow renumbering edits; on another branch geometric ones rerun, `--ids` ones go stale             |
 | Revisions   | `log` shows history; editing after `undo`/`checkout` branches and clears redo                       |
 
 ## Edit batches
@@ -112,4 +112,5 @@ How to recover:
   must carry a single ring of faces at least two faces wide whose loops are close to planar;
   adjust the slab's position, thickness or direction.
 - Exit code `2` means the JSON or arguments are malformed (message names the item and field);
-  exit code `1` with `stale_selection` means run `meshctl select NAME --rerun`.
+  exit code `1` with `stale_selection` (an `--ids` selection on another branch) means run
+  `meshctl select NAME --rerun`.

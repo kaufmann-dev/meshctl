@@ -237,23 +237,31 @@ def test_flip_rejects_inverted_quad(cli, stl, patch, tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- selections
 
 
-def test_selection_goes_stale_after_collapse(cli, stl, patch, tmp_path: Path) -> None:
+def test_selection_follows_collapse_and_reruns_on_other_branch(
+    cli, stl, patch, tmp_path: Path
+) -> None:
     cli("init", stl(icosphere(subdivisions=2)))
     code, out = cli("select", "cap", "--sphere", "0", "0", "10", "3")
     assert code == 0 and out["count"] > 0
+    before = {tuple(r[1:4]) for r in cli("query", "cap")[1]["rows"]}
     m = head_mesh(tmp_path)
-    v1, v2, _ = (int(x) for x in m.faces[0])
-    code, _ = cli("collapse-edge", "--file", patch([{"v1": v1, "v2": v2}]))
+    inside = [r[0] for r in cli("query", "cap")[1]["rows"]]
+    v1 = inside[0]
+    v2 = next(int(x) for f in m.faces if v1 in f for x in f if int(x) != v1 and int(x) in inside)
+    code, _ = cli("collapse-edge", "--file", patch([{"v1": v1, "v2": v2, "keep": "v1"}]))
     assert code == 0
     code, out = cli("query", "cap")
-    assert code == 1 and out["error"]["code"] == "stale_selection"
-    code, out = cli("select", "cap", "--rerun")
-    assert code == 0
-    code, out = cli("query", "cap")
-    assert code == 0
+    assert code == 0 and out["ids"] == "remapped" and out["dropped"] == 1
+    after = {tuple(r[1:4]) for r in out["rows"]}
+    assert after < before  # same vertices, one fewer
+    # An ID selection made after the collapse cannot follow an undo onto the old branch...
+    cli("select", "pick", "--ids", str(m.n_vertices - 2))
     cli("undo")
-    code, out = cli("query", "cap")  # selection now belongs to the undone branch
-    assert out["error"]["code"] == "stale_selection"
+    code, out = cli("query", "pick")
+    assert code == 1 and out["error"]["code"] == "stale_selection"
+    # ...but a geometric one is simply re-evaluated there.
+    code, out = cli("query", "cap")
+    assert code == 0 and {tuple(r[1:4]) for r in out["rows"]} == before
 
 
 def test_split_keeps_selection_valid(cli, stl, patch, tmp_path: Path) -> None:

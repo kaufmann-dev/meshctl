@@ -29,9 +29,9 @@ from .camera import (
 from .edits import run_edit
 from .errors import InvalidMeshError, NotFoundError, UsageError
 from .geometry import RayCaster
-from .mesh import FloatArray, IntArray, Mesh, cross, to_float32_grid, unit
+from .mesh import FloatArray, IntArray, Mesh, cross, unit
 from .stlio import load_stl_soup, weld, write_stl
-from .validate import DEFAULT_LIMIT, validate_full
+from .validate import DEFAULT_LIMIT, ValidationReport, validate_full
 from .workspace import Workspace
 
 RenderMode = Literal["clay", "wire", "flat", "selection", "diff"]
@@ -62,7 +62,10 @@ def init(
         raise InvalidMeshError(
             f"{source} is not a clean mesh: {report.summary()}", {"validation": report.to_dict()}
         )
-    Workspace.create(root, mesh, source, units, force)
+    ws = Workspace.create(root, mesh, source, units, force)
+    if report.shells is not None:
+        ws.save_shells(0, report.shells)
+    ws.update_stats(0, validation=_validation_record(report))
     return {
         "workspace": str(root.resolve()),
         "revision": 0,
@@ -77,22 +80,41 @@ def init(
     }
 
 
-def info(ws: Workspace, rev: int | None = None) -> dict[str, Any]:
-    """Size, extent, area, volume and topology summary."""
-    r = ws.resolve(rev)
-    mesh = ws.load(r)
-    lo, hi = mesh.bounds()
-    edges = mesh.edges()
-    elen = np.linalg.norm(mesh.vertices[edges[:, 0]] - mesh.vertices[edges[:, 1]], axis=1)
-    shells, _ = mesh.shells()
-    chi = mesh.n_vertices - len(edges) + mesh.n_faces
+def _validation_record(report: ValidationReport) -> dict[str, Any]:
+    """What the stats cache keeps about a validation run."""
     return {
-        "revision": r,
-        "head": ws.head,
-        "units": ws.config().units,
+        "valid": report.valid,
+        "scope": report.scope,
+        "summary": report.summary(),
+        "seconds": report.stats.get("seconds"),
+    }
+
+
+def info(ws: Workspace, rev: int | None = None) -> dict[str, Any]:
+    """Size, extent, area, volume and topology summary (cached per revision)."""
+    r = ws.resolve(rev)
+    cached = ws.stats(r).get("info")
+    if cached is None:
+        cached = _info(ws.load(r))
+        ws.update_stats(r, info=cached)
+    return {"revision": r, "head": ws.head, "units": ws.config().units, **cached}
+
+
+def _info(mesh: Mesh) -> dict[str, Any]:
+    lo, hi = mesh.bounds()
+    # Every workspace revision is a closed 2-manifold, so each edge is the half-edge a -> b with
+    # a < b of exactly one face corner.
+    f = mesh.faces.astype(np.int64)
+    a, b = f.ravel(), np.roll(f, -1, axis=1).ravel()
+    fwd = a < b
+    elen = np.linalg.norm(mesh.vertices[a[fwd]] - mesh.vertices[b[fwd]], axis=1)
+    n_edges = int(fwd.sum())
+    shells, _ = mesh.shells()
+    chi = mesh.n_vertices - n_edges + mesh.n_faces
+    return {
         "n_vertices": mesh.n_vertices,
         "n_faces": mesh.n_faces,
-        "n_edges": int(len(edges)),
+        "n_edges": n_edges,
         "bbox": {"min": vec32(lo), "max": vec32(hi)},
         "dimensions": (hi - lo).tolist(),
         "center": (0.5 * (lo + hi)).tolist(),
@@ -113,6 +135,9 @@ def validate(ws: Workspace, rev: int | None = None, limit: int = DEFAULT_LIMIT) 
     """Full validity gate; raises :class:`InvalidMeshError` with the report when invalid."""
     r = ws.resolve(rev)
     report = validate_full(ws.load(r), limit)
+    ws.update_stats(r, validation=_validation_record(report))
+    if report.shells is not None:
+        ws.save_shells(r, report.shells)
     if not report.valid:
         raise InvalidMeshError(
             f"revision {r} is invalid: {report.summary()}",
@@ -128,16 +153,22 @@ def export(
     rev: int | None = None,
     limit: int = DEFAULT_LIMIT,
 ) -> dict[str, Any]:
-    """Re-validate (as float32, exactly what STL stores) and write the STL."""
+    """Write the STL of a valid revision (validated in full first unless already known valid).
+
+    Workspace vertices are float32, exactly what STL stores, so the file is what was validated.
+    """
     r = ws.resolve(rev)
     mesh = ws.load(r)
-    mesh = Mesh(to_float32_grid(mesh.vertices), mesh.faces)
-    report = validate_full(mesh, limit)
-    if not report.valid:
-        raise InvalidMeshError(
-            f"revision {r} failed export validation: {report.summary()}",
-            {"revision": r, "validation": report.to_dict()},
-        )
+    known = ws.stats(r).get("validation", {})
+    if not known.get("valid"):
+        report = validate_full(mesh, limit)
+        ws.update_stats(r, validation=_validation_record(report))
+        if not report.valid:
+            raise InvalidMeshError(
+                f"revision {r} failed export validation: {report.summary()}",
+                {"revision": r, "validation": report.to_dict()},
+            )
+        known = _validation_record(report)
     write_stl(mesh, output, ascii)
     return {
         "output": str(output.resolve()),
@@ -146,6 +177,7 @@ def export(
         "n_vertices": mesh.n_vertices,
         "n_faces": mesh.n_faces,
         "bytes": output.stat().st_size,
+        "validation": known["scope"],
     }
 
 
@@ -312,8 +344,9 @@ def query(ws: Workspace, name: str, limit: int = 300, with_edges: bool = False) 
     """Vertex table ``(id, x, y, z, nx, ny, nz[, neighbors])`` of a selection (capped)."""
     if limit < 1:
         raise UsageError("--limit must be >= 1")
-    sel, ids = sel_mod.resolve_ids(ws, name)
     mesh = ws.load()
+    res = sel_mod.resolve(ws, name, mesh=mesh)
+    ids = res.ids
     shown = ids[:limit]
     normals = mesh.vertex_normals(shown) if len(shown) else np.zeros((0, 3))
     nbrs = mesh.neighbors(shown) if with_edges and len(shown) else {}
@@ -324,15 +357,17 @@ def query(ws: Workspace, name: str, limit: int = 300, with_edges: bool = False) 
         if with_edges:
             row.append(nbrs[vid])
         rows.append(row)
-    return {
+    out: dict[str, Any] = {
         "selection": name,
         "revision": ws.head,
         "count": len(ids),
         "returned": len(rows),
         "truncated": len(ids) > limit,
-        "columns": columns,
-        "rows": rows,
     }
+    if res.how != "current":
+        out["ids"] = res.how
+        out["dropped"] = res.dropped
+    return {**out, "columns": columns, "rows": rows}
 
 
 # --------------------------------------------------------------------------- editing

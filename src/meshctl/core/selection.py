@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -110,36 +111,95 @@ def load(ws: Workspace, name: str) -> Selection:
     return Selection.model_validate_json(path.read_text())
 
 
-def staleness(ws: Workspace, sel: Selection, rev: int | None = None) -> str | None:
-    """Explain why ``sel``'s vertex IDs are not valid at ``rev`` (default head), else ``None``."""
-    target = ws.resolve(rev)
+GEOMETRIC_OPS = frozenset({"sphere", "box", "all", "expand"})
+
+
+@dataclass(slots=True)
+class Resolved:
+    """A selection's vertex IDs at some revision and how they were obtained."""
+
+    selection: Selection
+    ids: IntArray
+    # "current" (stored IDs valid), "remapped" (followed renumbering edits) or "rerun"
+    # (geometric steps re-evaluated on the revision's mesh).
+    how: str = "current"
+    dropped: int = 0
+
+
+def _carry(ws: Workspace, sel: Selection, target: int) -> tuple[IntArray, int] | str:
+    """Stored IDs carried to ``target`` through recorded renumberings, or why that is impossible."""
+    ids = np.asarray(sel.vertex_ids, dtype=np.int64)
+    chain = ws.ancestors(target)
+    if sel.revision in chain:
+        dropped = 0
+        for r in reversed(chain[: chain.index(sel.revision)]):
+            if not ws.meta(r).ids_remapped:
+                continue
+            old_to_new = ws.remap(r)
+            if old_to_new is None:
+                return f"revision {r} renumbered vertex IDs without a recorded map"
+            new = old_to_new[ids]
+            dropped += int((new < 0).sum())
+            ids = np.unique(new[new >= 0])
+        return ids, dropped
     lca, below = ws.path(sel.revision, target)
     remaps = sorted(r for r in below if ws.meta(r).ids_remapped)
     if remaps:
         return (
-            f"vertex IDs were renumbered by collapse-edge in revision(s) {remaps} "
+            f"vertex IDs were renumbered in revision(s) {remaps} on another branch "
             f"between selection revision {sel.revision} and revision {target}"
         )
-    limit = ws.meta(lca).n_vertices
-    if sel.vertex_ids and max(sel.vertex_ids) >= limit and lca != sel.revision:
+    if len(ids) and ids.max() >= ws.meta(lca).n_vertices:
         return (
             f"selection contains vertices created after revision {lca} that do not exist "
             f"on the path to revision {target}"
         )
-    return None
+    return ids, 0
+
+
+def resolve(ws: Workspace, name: str, rev: int | None = None, mesh: Mesh | None = None) -> Resolved:
+    """A selection's IDs at ``rev`` (default head).
+
+    IDs follow every renumbering edit since the selection was made (removed vertices are
+    dropped). When that is impossible (another branch) a purely geometric selection is
+    re-evaluated on the revision's mesh; otherwise :class:`StaleSelectionError` is raised.
+    """
+    sel = load(ws, name)
+    target = ws.resolve(rev)
+    carried = _carry(ws, sel, target)
+    if not isinstance(carried, str):
+        ids, dropped = carried
+        how = (
+            "current"
+            if target == sel.revision or np.array_equal(ids, sel.vertex_ids)
+            else "remapped"
+        )
+        return Resolved(sel, ids, how, dropped)
+    if all(op.kind in GEOMETRIC_OPS for op in sel.ops):
+        m = mesh if mesh is not None else ws.load(target)
+        ids = np.zeros(0, dtype=np.int64)
+        for op in sel.ops:
+            ids = evaluate_op(m, op, ids)
+        return Resolved(sel, ids, "rerun")
+    raise StaleSelectionError(
+        f"selection {name!r} is stale: {carried}. Re-run its query with "
+        f"`meshctl select {name} --rerun`.",
+        {"selection": name, "selection_revision": sel.revision},
+    )
 
 
 def resolve_ids(ws: Workspace, name: str, rev: int | None = None) -> tuple[Selection, IntArray]:
-    """Load a selection and return its IDs, raising if they are stale at ``rev``."""
-    sel = load(ws, name)
-    why = staleness(ws, sel, rev)
-    if why:
-        raise StaleSelectionError(
-            f"selection {name!r} is stale: {why}. Re-run its query with "
-            f"`meshctl select {name} --rerun`.",
-            {"selection": name, "selection_revision": sel.revision},
-        )
-    return sel, np.asarray(sel.vertex_ids, dtype=np.int64)
+    """Load a selection and return its IDs at ``rev`` (see :func:`resolve`)."""
+    r = resolve(ws, name, rev)
+    return r.selection, r.ids
+
+
+def staleness(ws: Workspace, sel: Selection, rev: int | None = None) -> str | None:
+    """Why ``sel`` cannot be used at ``rev`` (default head), else ``None``."""
+    carried = _carry(ws, sel, ws.resolve(rev))
+    if isinstance(carried, str) and not all(op.kind in GEOMETRIC_OPS for op in sel.ops):
+        return carried
+    return None
 
 
 def summary(ws: Workspace, sel: Selection) -> dict[str, Any]:

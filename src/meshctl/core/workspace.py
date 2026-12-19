@@ -5,9 +5,14 @@ Layout::
     .meshwork/
       config.json             source file, units, creation time
       state.json              head revision, redo stack, next revision id
-      revs/<n>/mesh.npz       vertices (+ faces when topology changed) for revision n
+      revs/<n>/mesh.npz       float32 vertices (+ faces when topology changed), or only the
+                              vertices that moved since the parent (a delta revision)
       revs/<n>/meta.json      command, args, parent, deltas, topology flags, result summary
       revs/<n>/patch.json     the edit batch that produced revision n (if any)
+      revs/<n>/remap.npy      old -> new vertex IDs (-1 = removed) when n renumbered vertices
+      revs/<n>/stats.json     cached results for n (info, validation)
+      revs/<n>/shells.npz     cached per-shell orientation state (vertex labels live with the
+                              revision that owns the faces)
       selections/<name>.json  named selections
       renders/                default output folder for images and their sidecars
 """
@@ -25,9 +30,14 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from .errors import MeshctlError, NotFoundError, UsageError
-from .mesh import Mesh
+from .mesh import IntArray, Mesh
+from .validate import ShellState, shell_state
 
 DEFAULT_DIRNAME = ".meshwork"
+# A delta revision stores only moved vertices; every this many deltas a full copy is written.
+MAX_DELTA_CHAIN = 16
+# Above this share of moved vertices a full copy is smaller than a delta.
+MAX_DELTA_FRACTION = 0.25
 
 
 def now_iso() -> str:
@@ -67,7 +77,26 @@ class RevisionMeta(BaseModel):
     topology_changed: bool = False
     ids_remapped: bool = False
     faces_rev: int
+    # Revision holding the full vertex array this one is a delta on (None: it holds its own).
+    vertices_rev: int | None = None
+    delta_chain: int = 0
     result: dict[str, Any] = Field(default_factory=dict)
+
+
+def _check_float32(mesh: Mesh) -> None:
+    """Workspace vertices must be float32-representable (what STL stores and the gate checked)."""
+    if not np.array_equal(mesh.vertices.astype(np.float32), mesh.vertices):
+        raise ValueError("vertex coordinates must be float32-representable")
+
+
+def _relabel(st: ShellState, labels: IntArray) -> ShellState:
+    """Express ``st`` in the shell numbering of ``labels`` (same shells, other numbering)."""
+    used = labels >= 0
+    order = np.zeros(st.n, dtype=np.int64)
+    order[labels[used]] = st.vlabel[used]
+    return ShellState(
+        labels, st.volume[order], st.depth[order], st.bmin[order], st.bmax[order], st.ref[order]
+    )
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -87,7 +116,8 @@ class Workspace:
 
     @classmethod
     def create(cls, root: Path, mesh: Mesh, source: Path, units: str, force: bool) -> Workspace:
-        """Create a fresh workspace with ``mesh`` as revision 0."""
+        """Create a fresh workspace with ``mesh`` as revision 0 (vertices must be float32)."""
+        _check_float32(mesh)
         if root.exists():
             if not force:
                 raise UsageError(f"workspace {root} already exists (use --force to replace it)")
@@ -188,23 +218,43 @@ class Workspace:
         """Load the mesh of ``rev`` (default: head)."""
         r = self.resolve(rev)
         meta = self.meta(r)
-        with np.load(self._rev_dir(r) / "mesh.npz") as data:
-            vertices = data["vertices"]
+        key = r if meta.vertices_rev is None else meta.vertices_rev
+        with np.load(self._rev_dir(key) / "mesh.npz") as data:
+            vertices = np.asarray(data["vertices"], dtype=np.float64)
+        if key != r:
+            chain = self.ancestors(r)
+            for d in reversed(chain[: chain.index(key)]):
+                with np.load(self._rev_dir(d) / "mesh.npz") as data:
+                    vertices[data["moved_ids"]] = data["moved_xyz"]
         with np.load(self._rev_dir(meta.faces_rev) / "mesh.npz") as data:
             faces = data["faces"]
         return Mesh(vertices, faces)
 
-    def _write_revision(self, mesh: Mesh, meta: RevisionMeta, patch: Any | None) -> None:
+    def _write_revision(
+        self,
+        mesh: Mesh,
+        meta: RevisionMeta,
+        patch: Any | None,
+        moved: IntArray | None = None,
+        old_to_new: IntArray | None = None,
+    ) -> None:
         final = self._rev_dir(meta.rev)
         tmp = final.with_name(f".tmp-{meta.rev}")
         if tmp.exists():
             shutil.rmtree(tmp)
         tmp.mkdir(parents=True)
         # Uncompressed (fastest to load); faces only when this revision changed topology.
-        if meta.faces_rev == meta.rev:
-            np.savez(tmp / "mesh.npz", vertices=mesh.vertices, faces=mesh.faces)
+        arrays: dict[str, Any] = {}
+        if moved is not None:
+            arrays["moved_ids"] = moved.astype(np.int32)
+            arrays["moved_xyz"] = mesh.vertices[moved].astype(np.float32)
         else:
-            np.savez(tmp / "mesh.npz", vertices=mesh.vertices)
+            arrays["vertices"] = mesh.vertices.astype(np.float32)
+        if meta.faces_rev == meta.rev:
+            arrays["faces"] = mesh.faces
+        np.savez(tmp / "mesh.npz", **arrays)
+        if old_to_new is not None:
+            np.save(tmp / "remap.npy", old_to_new.astype(np.int32))
         if patch is not None:
             (tmp / "patch.json").write_text(json.dumps(patch))
         (tmp / "meta.json").write_text(meta.model_dump_json(indent=1))
@@ -220,11 +270,35 @@ class Workspace:
         ids_remapped: bool = False,
         result: dict[str, Any] | None = None,
         patch: Any | None = None,
+        parent_mesh: Mesh | None = None,
+        old_to_new: IntArray | None = None,
+        shells: ShellState | None = None,
+        validation: dict[str, Any] | None = None,
     ) -> RevisionMeta:
-        """Write ``mesh`` as a new child of head, move head to it and clear the redo stack."""
+        """Write ``mesh`` as a new child of head, move head to it and clear the redo stack.
+
+        With ``parent_mesh`` (the head mesh) an edit that kept the topology is stored as a delta.
+        ``old_to_new`` is saved when vertices were renumbered; ``shells`` and ``validation`` seed
+        the new revision's caches.
+        """
+        _check_float32(mesh)
         state = self.state()
         parent = self.meta(state.head)
         rev = state.next_rev
+        moved: IntArray | None = None
+        vertices_rev: int | None = None
+        chain = 0
+        if (
+            not topology_changed
+            and parent_mesh is not None
+            and parent.delta_chain + 1 < MAX_DELTA_CHAIN
+            and parent_mesh.n_vertices == mesh.n_vertices
+        ):
+            changed = np.flatnonzero((parent_mesh.vertices != mesh.vertices).any(axis=1))
+            if len(changed) <= MAX_DELTA_FRACTION * mesh.n_vertices:
+                moved = changed
+                vertices_rev = parent.rev if parent.vertices_rev is None else parent.vertices_rev
+                chain = parent.delta_chain + 1
         meta = RevisionMeta(
             rev=rev,
             parent=parent.rev,
@@ -238,11 +312,71 @@ class Workspace:
             topology_changed=topology_changed,
             ids_remapped=ids_remapped,
             faces_rev=rev if topology_changed else parent.faces_rev,
+            vertices_rev=vertices_rev,
+            delta_chain=chain,
             result=result or {},
         )
-        self._write_revision(mesh, meta, patch)
+        self._write_revision(mesh, meta, patch, moved, old_to_new if ids_remapped else None)
+        if shells is not None:
+            self.save_shells(rev, shells)
+        if validation is not None:
+            self.update_stats(rev, validation=validation)
         self.save_state(State(head=rev, redo=[], next_rev=rev + 1))
         return meta
+
+    # ------------------------------------------------------------------ per-revision caches
+
+    def stats(self, rev: int) -> dict[str, Any]:
+        """Cached results for ``rev`` (revisions are immutable, so entries never go stale)."""
+        path = self._rev_dir(rev) / "stats.json"
+        return json.loads(path.read_text()) if path.is_file() else {}
+
+    def update_stats(self, rev: int, **entries: Any) -> None:
+        """Add or replace cached entries for ``rev``."""
+        data = self.stats(rev)
+        data.update(entries)
+        _write_json(self._rev_dir(rev) / "stats.json", data)
+
+    def remap(self, rev: int) -> IntArray | None:
+        """Old -> new vertex IDs of a renumbering revision, if recorded."""
+        path = self._rev_dir(rev) / "remap.npy"
+        return np.load(path).astype(np.int64) if path.is_file() else None
+
+    def save_shells(self, rev: int, st: ShellState) -> None:
+        """Cache the shell state of ``rev``."""
+        labels = self._rev_dir(self.meta(rev).faces_rev) / "vlabel.npy"
+        if not labels.is_file():
+            np.save(labels, st.vlabel.astype(np.int32))
+        np.savez(
+            self._rev_dir(rev) / "shells.npz",
+            volume=st.volume,
+            depth=st.depth,
+            bmin=st.bmin,
+            bmax=st.bmax,
+            ref=st.ref,
+        )
+
+    def shell_state(self, rev: int, mesh: Mesh | None = None) -> ShellState:
+        """Shell state of ``rev`` from the cache, computing and caching it if needed."""
+        meta = self.meta(rev)
+        small = self._rev_dir(rev) / "shells.npz"
+        labels = self._rev_dir(meta.faces_rev) / "vlabel.npy"
+        if small.is_file() and labels.is_file():
+            with np.load(small) as d:
+                return ShellState(
+                    np.load(labels).astype(np.int64),
+                    d["volume"],
+                    d["depth"],
+                    d["bmin"],
+                    d["bmax"],
+                    d["ref"],
+                )
+        st = shell_state(mesh if mesh is not None else self.load(rev))
+        if labels.is_file():
+            # Keep the labelling the faces' owner revision already published.
+            st = _relabel(st, np.load(labels).astype(np.int64))
+        self.save_shells(rev, st)
+        return st
 
     # ------------------------------------------------------------------ history navigation
 

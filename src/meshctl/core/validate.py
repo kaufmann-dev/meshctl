@@ -14,9 +14,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 from . import geometry as geo
-from .mesh import FloatArray, IntArray, Mesh, cross, dot, unit
+from .mesh import FloatArray, IndexArray, IntArray, Mesh, cross, dot, unit
 
 DEFAULT_LIMIT = 20
 # Relative tolerances (scaled by the bounding-box diagonal / face size).
@@ -45,6 +46,7 @@ class ValidationReport:
     scope: str
     issues: list[Issue] = field(default_factory=list)
     stats: dict[str, Any] = field(default_factory=dict)
+    shells: ShellState | None = None
 
     @property
     def valid(self) -> bool:
@@ -142,14 +144,19 @@ def _check_degenerate(
     ]
 
 
-def _check_duplicates(mesh: Mesh, limit: int) -> list[Issue]:
-    s = np.sort(mesh.faces, axis=1)
+def _check_duplicates(
+    faces: IndexArray, limit: int, face_ids: IntArray | None = None
+) -> list[Issue]:
+    """Faces with the same vertex set. ``face_ids`` maps rows of ``faces`` to mesh face IDs."""
+    s = np.sort(faces, axis=1)
     order = np.lexsort((s[:, 2], s[:, 1], s[:, 0]))
     k = s[order]
     dup = np.flatnonzero((k[1:] == k[:-1]).all(axis=1))
     if len(dup) == 0:
         return []
     pairs = np.stack([order[dup], order[dup + 1]], axis=1)
+    if face_ids is not None:
+        pairs = face_ids[pairs]
     return [
         Issue(
             "duplicate_faces",
@@ -160,17 +167,32 @@ def _check_duplicates(mesh: Mesh, limit: int) -> list[Issue]:
     ]
 
 
-def _check_edges(mesh: Mesh, limit: int) -> tuple[list[Issue], IntArray | None]:
-    """Edge manifoldness and winding. Returns the half-edge twin map when everything is OK."""
-    f = mesh.faces.astype(np.int64)
-    n = mesh.n_vertices
+def _check_edges(
+    faces: IndexArray,
+    n: int,
+    limit: int,
+    face_ids: IntArray | None = None,
+    vertex_mask: NDArray[np.bool_] | None = None,
+) -> tuple[list[Issue], IntArray | None]:
+    """Edge manifoldness and winding. Returns the half-edge twin map when everything is OK.
+
+    With ``vertex_mask`` only edges touching a masked vertex are checked (the caller passes every
+    face incident to those vertices, so their edges are complete); unchecked half-edges get twin
+    ``-1``. ``face_ids`` maps rows of ``faces`` to mesh face IDs for reporting.
+    """
+    f = faces.astype(np.int64)
+    ids = np.arange(len(f)) if face_ids is None else face_ids
     src = f.ravel()
     dst = np.roll(f, -1, axis=1).ravel()
-    lo = np.minimum(src, dst)
-    hi = np.maximum(src, dst)
+    half = np.arange(len(src))
+    if vertex_mask is not None:
+        half = half[vertex_mask[src] | vertex_mask[dst]]
+    lo = np.minimum(src[half], dst[half])
+    hi = np.maximum(src[half], dst[half])
     key = lo * n + hi
     order = np.argsort(key, kind="stable")
     k = key[order]
+    he = half[order]
     starts = np.flatnonzero(np.r_[True, k[1:] != k[:-1]])
     counts = np.diff(np.r_[starts, len(k)])
     issues: list[Issue] = []
@@ -186,7 +208,10 @@ def _check_edges(mesh: Mesh, limit: int) -> tuple[list[Issue], IntArray | None]:
                 "boundary_edges",
                 f"{len(boundary)} boundary edges (mesh not closed)",
                 len(boundary),
-                {"edges": edge_list(boundary), "faces": _cap(order[starts[boundary]] // 3, limit)},
+                {
+                    "edges": edge_list(boundary),
+                    "faces": _cap(ids[he[starts[boundary]] // 3], limit),
+                },
             )
         )
     nonmanifold = np.flatnonzero(counts > 2)
@@ -200,8 +225,8 @@ def _check_edges(mesh: Mesh, limit: int) -> tuple[list[Issue], IntArray | None]:
             )
         )
     pair_groups = np.flatnonzero(counts == 2)
-    h1 = order[starts[pair_groups]]
-    h2 = order[starts[pair_groups] + 1]
+    h1 = he[starts[pair_groups]]
+    h2 = he[starts[pair_groups] + 1]
     same_dir = src[h1] == src[h2]
     if same_dir.any():
         bad = pair_groups[same_dir]
@@ -213,14 +238,14 @@ def _check_edges(mesh: Mesh, limit: int) -> tuple[list[Issue], IntArray | None]:
                 {
                     "edges": edge_list(bad),
                     "faces": _cap(
-                        np.unique(np.concatenate([h1[same_dir], h2[same_dir]]) // 3), limit
+                        np.unique(ids[np.concatenate([h1[same_dir], h2[same_dir]]) // 3]), limit
                     ),
                 },
             )
         )
     if issues:
         return issues, None
-    twin = np.empty(len(src), dtype=np.int64)
+    twin = np.full(len(src), -1, dtype=np.int64)
     twin[h1] = h2
     twin[h2] = h1
     return [], twin
@@ -242,25 +267,34 @@ def _check_unreferenced(mesh: Mesh, limit: int) -> list[Issue]:
     ]
 
 
-def _check_vertex_fans(mesh: Mesh, twin: IntArray, limit: int) -> list[Issue]:
+def _check_vertex_fans(
+    faces: IndexArray,
+    twin: IntArray,
+    n: int,
+    limit: int,
+    vertex_mask: NDArray[np.bool_] | None = None,
+) -> list[Issue]:
     """Each vertex's incident faces must form one closed fan (no pinched vertices).
 
     ``sigma`` maps each outgoing half-edge to the next one around the same vertex; it is a
     permutation whose cycles are the fans. Cycles are labelled by their smallest member via
     pointer doubling, so a vertex is manifold iff exactly one of its half-edges is a label.
+    With ``vertex_mask`` only masked vertices are judged (half-edges without a twin are fixed).
     """
     h = np.arange(len(twin), dtype=np.int64)
     nxt = (h // 3) * 3 + (h % 3 + 1) % 3
-    sigma = nxt[twin]
-    origin = mesh.faces.ravel()
-    valence = int(np.bincount(origin, minlength=mesh.n_vertices).max())
+    sigma = np.where(twin >= 0, nxt[np.maximum(twin, 0)], h)
+    origin = faces.ravel()
+    judged = np.ones(n, dtype=bool) if vertex_mask is None else vertex_mask
+    counted = judged[origin]
+    valence = int(np.bincount(origin[counted], minlength=n).max()) if counted.any() else 1
     label, jump = h.copy(), sigma
     steps = 1
     while steps < valence:
         label = np.minimum(label, label[jump])
         jump = jump[jump]
         steps *= 2
-    fans = np.bincount(origin[label == h], minlength=mesh.n_vertices)
+    fans = np.bincount(origin[(label == h) & counted], minlength=n)
     bad = np.flatnonzero(fans > 1)
     if len(bad) == 0:
         return []
@@ -274,38 +308,191 @@ def _check_vertex_fans(mesh: Mesh, twin: IntArray, limit: int) -> list[Issue]:
     ]
 
 
-def _check_orientation(mesh: Mesh, limit: int) -> tuple[list[Issue], dict[str, Any]]:
-    n_shells, label = mesh.shells()
-    vols = np.bincount(label, weights=mesh.signed_volumes(), minlength=n_shells)
-    depth = np.zeros(n_shells, dtype=np.int64)
-    if n_shells > 1:
-        tris = mesh.triangles()
-        first_face = np.zeros(n_shells, dtype=np.int64)
-        first_face[label[::-1]] = np.arange(mesh.n_faces)[::-1]
-        bmin = np.full((n_shells, 3), np.inf)
-        bmax = np.full((n_shells, 3), -np.inf)
-        tmin, tmax = tris.min(axis=1), tris.max(axis=1)
-        for d in range(3):
-            np.minimum.at(bmin[:, d], label, tmin[:, d])
-            np.maximum.at(bmax[:, d], label, tmax[:, d])
-        for i in range(n_shells):
-            inside = np.flatnonzero(np.all((bmin <= bmin[i]) & (bmax >= bmax[i]), axis=1))
+def _check_local_topology(mesh: Mesh, vertices: IndexArray, limit: int) -> list[Issue]:
+    """Duplicate-face, edge and fan checks restricted to the stars of ``vertices``."""
+    mask = np.zeros(mesh.n_vertices, dtype=bool)
+    mask[vertices] = True
+    star = np.flatnonzero(mask[mesh.faces].any(axis=1))
+    faces = mesh.faces[star].astype(np.int64)
+    issues = _check_duplicates(faces, limit, star)
+    edge_issues, twin = _check_edges(faces, mesh.n_vertices, limit, star, mask)
+    issues += edge_issues
+    if twin is not None:
+        issues += _check_vertex_fans(faces, twin, mesh.n_vertices, limit, mask)
+    return issues
+
+
+# --------------------------------------------------------------------------- orientation
+
+
+@dataclass(slots=True)
+class ShellState:
+    """What the orientation check knows about each shell, cached per revision.
+
+    ``vlabel`` is the shell of every vertex (``-1`` if unreferenced); ``ref`` is the lowest vertex
+    ID of each shell, the point whose winding numbers give its nesting ``depth``.
+    """
+
+    vlabel: IntArray
+    volume: FloatArray
+    depth: IntArray
+    bmin: FloatArray
+    bmax: FloatArray
+    ref: IntArray
+
+    @property
+    def n(self) -> int:
+        """Number of shells."""
+        return len(self.volume)
+
+
+def _signed_volumes(tris: FloatArray) -> FloatArray:
+    return dot(tris[:, 0], cross(tris[:, 1], tris[:, 2])) / 6.0
+
+
+def _shell_geometry(mesh: Mesh) -> ShellState:
+    """Labels, volumes, boxes and reference vertices; nesting depth left at zero."""
+    n_shells, flabel = mesh.shells()
+    vlabel = np.full(mesh.n_vertices, -1, dtype=np.int64)
+    vlabel[mesh.faces.ravel()] = np.repeat(flabel, 3)
+    volume = np.bincount(flabel, weights=mesh.signed_volumes(), minlength=n_shells)
+    used = np.flatnonzero(vlabel >= 0)
+    lab = vlabel[used]
+    pts = mesh.vertices[used]
+    bmin = np.full((n_shells, 3), np.inf)
+    bmax = np.full((n_shells, 3), -np.inf)
+    for d in range(3):
+        np.minimum.at(bmin[:, d], lab, pts[:, d])
+        np.maximum.at(bmax[:, d], lab, pts[:, d])
+    ref = np.full(n_shells, mesh.n_vertices, dtype=np.int64)
+    np.minimum.at(ref, lab, used)
+    return ShellState(vlabel, volume, np.zeros(n_shells, dtype=np.int64), bmin, bmax, ref)
+
+
+def _nesting_depth(mesh: Mesh, st: ShellState, shells: IntArray) -> None:
+    """Set ``st.depth`` of ``shells``: how many other shells enclose each one's reference point."""
+    flabel: IntArray | None = None
+    for i in shells:
+        inside = np.flatnonzero(np.all((st.bmin <= st.bmin[i]) & (st.bmax >= st.bmax[i]), axis=1))
+        inside = inside[inside != i]
+        depth = 0
+        if len(inside):
+            if flabel is None:
+                flabel = st.vlabel[mesh.faces[:, 0]]
+            point = mesh.vertices[st.ref[i]]
             for j in inside:
-                if j == i:
-                    continue
-                w = geo.winding_number(tris[first_face[i], 0], tris[label == j])
+                w = geo.winding_number(point, mesh.triangles(np.flatnonzero(flabel == j)))
                 if abs(w) > 0.5:
-                    depth[i] += 1
-    expected = np.where(depth % 2 == 0, 1.0, -1.0)
-    bad = np.flatnonzero(np.sign(vols) != expected)
-    stats = {"shells": n_shells}
+                    depth += 1
+        st.depth[i] = depth
+
+
+def shell_state(mesh: Mesh) -> ShellState:
+    """Complete shell state of ``mesh``."""
+    st = _shell_geometry(mesh)
+    if st.n > 1:
+        _nesting_depth(mesh, st, np.arange(st.n))
+    return st
+
+
+def update_shell_state(
+    prior: ShellState,
+    parent: Mesh,
+    mesh: Mesh,
+    *,
+    topology_changed: bool,
+    affected_faces: IntArray,
+    touched: IntArray,
+    old_to_new: IntArray | None,
+) -> ShellState:
+    """Shell state of ``mesh`` derived from its parent's without global winding numbers.
+
+    Nesting depth is a winding number of a point on the shell, which only changes for points
+    inside the region swept by the edit; that region lies in the box around the old and new
+    positions of every touched vertex, so only shells with a reference point in that box (or a
+    shell that was split, merged or created) are recomputed.
+    """
+    n_new = mesh.n_vertices
+    new_to_old = np.full(n_new, -1, dtype=np.int64)
+    if old_to_new is None:
+        k = min(n_new, parent.n_vertices)
+        new_to_old[:k] = np.arange(k)
+        removed = np.zeros(0, dtype=np.int64)
+    else:
+        kept = np.flatnonzero(old_to_new >= 0)
+        new_to_old[old_to_new[kept]] = kept
+        removed = np.flatnonzero(old_to_new < 0)
+    touched = np.unique(np.concatenate([touched, mesh.faces[affected_faces].ravel()])).astype(
+        np.int64
+    )
+    old_touched = new_to_old[touched]
+    swept = np.concatenate(
+        [
+            mesh.vertices[touched],
+            parent.vertices[old_touched[old_touched >= 0]],
+            parent.vertices[removed],
+        ]
+    )
+    eps = length_eps(mesh)
+    lo, hi = swept.min(axis=0) - eps, swept.max(axis=0) + eps
+
+    def in_box(p: FloatArray) -> NDArray[np.bool_]:
+        return np.all((p >= lo) & (p <= hi), axis=-1)
+
+    touched_mask = np.zeros(n_new, dtype=bool)
+    touched_mask[touched] = True
+    if not topology_changed:
+        st = ShellState(
+            prior.vlabel,
+            prior.volume.copy(),
+            prior.depth.copy(),
+            prior.bmin.copy(),
+            prior.bmax.copy(),
+            prior.ref,
+        )
+        lab = st.vlabel[mesh.faces[affected_faces, 0]]
+        dv = _signed_volumes(mesh.triangles(affected_faces)) - _signed_volumes(
+            parent.triangles(affected_faces)
+        )
+        st.volume += np.bincount(lab, weights=dv, minlength=st.n)
+        for sh in np.unique(st.vlabel[touched]):
+            pts = mesh.vertices[st.vlabel == sh]
+            st.bmin[sh], st.bmax[sh] = pts.min(axis=0), pts.max(axis=0)
+        redo = np.flatnonzero(touched_mask[st.ref] | in_box(mesh.vertices[st.ref]))
+    else:
+        st = _shell_geometry(mesh)
+        has_old = new_to_old >= 0
+        pairs = np.unique(
+            np.stack([st.vlabel[has_old], prior.vlabel[new_to_old[has_old]]], axis=1), axis=0
+        )
+        pairs = pairs[pairs[:, 0] >= 0]
+        olds_per_new = np.bincount(pairs[:, 0], minlength=st.n)
+        news_per_old = np.bincount(pairs[:, 1], minlength=prior.n)
+        source = np.full(st.n, -1, dtype=np.int64)
+        source[pairs[:, 0]] = pairs[:, 1]
+        # An inherited depth needs one unchanged point of the shell outside the swept box.
+        stable = has_old & ~touched_mask & ~in_box(mesh.vertices) & (st.vlabel >= 0)
+        anchored = np.zeros(st.n, dtype=bool)
+        anchored[st.vlabel[stable]] = True
+        ok = (olds_per_new == 1) & anchored & (source >= 0)
+        ok[ok] &= news_per_old[source[ok]] == 1
+        st.depth[ok] = prior.depth[source[ok]]
+        redo = np.flatnonzero(~ok)
+    if st.n > 1 and len(redo):
+        _nesting_depth(mesh, st, redo)
+    return st
+
+
+def _orientation_issues(mesh: Mesh, st: ShellState, limit: int) -> list[Issue]:
+    expected = np.where(st.depth % 2 == 0, 1.0, -1.0)
+    bad = np.flatnonzero(np.sign(st.volume) != expected)
     if len(bad) == 0:
-        return [], stats
+        return []
     detail = [
-        {"shell": int(s), "volume": float(vols[s]), "nesting_depth": int(depth[s])}
+        {"shell": int(s), "volume": float(st.volume[s]), "nesting_depth": int(st.depth[s])}
         for s in bad[:limit]
     ]
-    faces = [int(np.flatnonzero(label == s)[0]) for s in bad[:limit]]
+    faces = [int(np.flatnonzero((mesh.faces == st.ref[s]).any(axis=1))[0]) for s in bad[:limit]]
     return [
         Issue(
             "orientation",
@@ -314,7 +501,7 @@ def _check_orientation(mesh: Mesh, limit: int) -> tuple[list[Issue], dict[str, A
             len(bad),
             {"shells": detail, "faces": faces},
         )
-    ], stats
+    ]
 
 
 def _check_self_intersections(
@@ -358,16 +545,16 @@ def validate_full(mesh: Mesh, limit: int = DEFAULT_LIMIT) -> ValidationReport:
         return report
     fcross = mesh.face_cross()
     report.issues += _check_degenerate(mesh, None, limit, fcross)
-    report.issues += _check_duplicates(mesh, limit)
+    report.issues += _check_duplicates(mesh.faces, limit)
     report.issues += _check_unreferenced(mesh, limit)
-    edge_issues, twin = _check_edges(mesh, limit)
+    edge_issues, twin = _check_edges(mesh.faces, mesh.n_vertices, limit)
     report.issues += edge_issues
     if twin is not None:
-        report.issues += _check_vertex_fans(mesh, twin, limit)
+        report.issues += _check_vertex_fans(mesh.faces, twin, mesh.n_vertices, limit)
     if not report.issues:
-        orient, stats = _check_orientation(mesh, limit)
-        report.issues += orient
-        report.stats.update(stats)
+        report.shells = shell_state(mesh)
+        report.stats["shells"] = report.shells.n
+        report.issues += _orientation_issues(mesh, report.shells, limit)
     if not any(i.check == "degenerate_faces" for i in report.issues):
         report.issues += _check_self_intersections(mesh, None, limit, fcross)
     report.stats["seconds"] = round(time.perf_counter() - t0, 3)
@@ -375,30 +562,47 @@ def validate_full(mesh: Mesh, limit: int = DEFAULT_LIMIT) -> ValidationReport:
 
 
 def validate_local(
-    mesh: Mesh, affected_faces: IntArray, topology_changed: bool, limit: int = DEFAULT_LIMIT
+    mesh: Mesh,
+    affected_faces: IntArray,
+    topology_changed: bool,
+    *,
+    parent: Mesh,
+    prior: ShellState,
+    touched: IntArray,
+    old_to_new: IntArray | None = None,
+    limit: int = DEFAULT_LIMIT,
 ) -> ValidationReport:
-    """Post-edit gate: global cheap checks plus self-intersection tests near ``affected_faces``.
+    """Post-edit gate: the full verdict, computed only around what the edit changed.
 
-    Topology checks run on the whole mesh only when the edit changed connectivity.
+    ``parent`` is the mesh before the edit and ``prior`` its shell state; ``touched`` holds every
+    (new) vertex ID whose position or incident faces changed and ``old_to_new`` the renumbering,
+    if any. Topology checks cover the stars of the touched vertices, orientation is updated from
+    ``prior`` and self-intersections are tested against the affected faces only.
     """
     t0 = time.perf_counter()
     affected = np.unique(np.asarray(affected_faces, dtype=np.int64))
+    touched = np.unique(np.asarray(touched, dtype=np.int64))
     report = ValidationReport(scope="local")
     report.issues += _check_basic(mesh, limit)
     if report.issues:
         return report
     report.issues += _check_degenerate(mesh, affected, limit)
     if topology_changed:
-        report.issues += _check_duplicates(mesh, limit)
         report.issues += _check_unreferenced(mesh, limit)
-        edge_issues, twin = _check_edges(mesh, limit)
-        report.issues += edge_issues
-        if twin is not None:
-            report.issues += _check_vertex_fans(mesh, twin, limit)
+        star = np.union1d(touched, mesh.faces[affected].ravel())
+        report.issues += _check_local_topology(mesh, star, limit)
     if not report.issues:
-        orient, stats = _check_orientation(mesh, limit)
-        report.issues += orient
-        report.stats.update(stats)
+        report.shells = update_shell_state(
+            prior,
+            parent,
+            mesh,
+            topology_changed=topology_changed,
+            affected_faces=affected,
+            touched=touched,
+            old_to_new=old_to_new,
+        )
+        report.stats["shells"] = report.shells.n
+        report.issues += _orientation_issues(mesh, report.shells, limit)
     if not any(i.check == "degenerate_faces" for i in report.issues) and len(affected):
         report.issues += _check_self_intersections(mesh, affected, limit)
     report.stats["checked_faces"] = int(len(affected))

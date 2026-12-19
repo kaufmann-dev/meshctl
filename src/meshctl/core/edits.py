@@ -16,7 +16,13 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, mo
 
 from .errors import EditRejectedError, UsageError
 from .mesh import FloatArray, IntArray, Mesh, cross, dot, to_float32_grid, unit
-from .validate import DEGENERATE_REL, ValidationReport, validate_full, validate_local
+from .validate import (
+    DEGENERATE_REL,
+    ShellState,
+    ValidationReport,
+    validate_full,
+    validate_local,
+)
 from .workspace import Workspace
 
 Vec3 = tuple[float, float, float]
@@ -168,6 +174,10 @@ class EditOutcome:
     ids_remapped: bool
     info: dict[str, Any]
     item_vertices: list[set[int]] = field(default_factory=list)
+    # New IDs of every vertex whose position or incident faces changed.
+    touched: IntArray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    # Old -> new vertex IDs (-1 = removed) when the edit renumbered vertices.
+    old_to_new: IntArray | None = None
 
 
 # --------------------------------------------------------------------------- move
@@ -214,6 +224,7 @@ def apply_move(mesh: Mesh, items: list[MoveItem]) -> EditOutcome:
             "mean_displacement": float(disp.mean()),
         },
         item_vertices=[{int(i)} for i in ids],
+        touched=ids,
     )
 
 
@@ -236,6 +247,7 @@ class TopoEditor:
         self.ptr, self.idx = mesh.vertex_face_csr()
         self.inc: dict[int, set[int]] = {}
         self.changed: set[int] = set()
+        self.touched: set[int] = set()
         self.removed_by: dict[int, int] = {}
 
     def vf(self, v: int) -> set[int]:
@@ -296,9 +308,11 @@ class TopoEditor:
         """Replace face ``f``."""
         for v in self.F[f]:
             self.vf(int(v)).discard(f)
+            self.touched.add(int(v))
         self.F[f] = tri
         for v in tri:
             self.vf(v).add(f)
+            self.touched.add(v)
         self.changed.add(f)
 
     def add_face(self, tri: tuple[int, int, int]) -> int:
@@ -308,6 +322,7 @@ class TopoEditor:
         self.F[f] = tri
         for v in tri:
             self.vf(v).add(f)
+            self.touched.add(v)
         self.changed.add(f)
         return f
 
@@ -315,6 +330,7 @@ class TopoEditor:
         """Delete face ``f``."""
         for v in self.F[f]:
             self.vf(int(v)).discard(f)
+            self.touched.add(int(v))
         self.face_alive[f] = False
         self.changed.discard(f)
 
@@ -330,21 +346,28 @@ class TopoEditor:
         """Reposition ``v``; all its faces need re-validation."""
         self.V[v] = p
         self.changed.update(self.vf(v))
+        self.touched.add(v)
 
-    def finish(self) -> tuple[Mesh, IntArray, IntArray | None]:
-        """Compact into a mesh. Returns ``(mesh, changed_face_ids, old_to_new or None)``."""
+    def finish(self) -> tuple[Mesh, IntArray, IntArray | None, IntArray]:
+        """Compact into a mesh.
+
+        Returns ``(mesh, changed_face_ids, old_to_new or None, touched_vertex_ids)``; the map
+        covers the pre-edit vertices only (vertices added by the edit keep their order after them).
+        """
         alive_f = self.face_alive[: self.nf]
         face_new = np.cumsum(alive_f) - 1
         faces = self.F[: self.nf][alive_f]
         changed = np.array(sorted(f for f in self.changed if alive_f[f]), dtype=np.int64)
         changed = face_new[changed] if len(changed) else changed
+        touched = np.array(sorted(self.touched), dtype=np.int64)
         alive_v = self.vert_alive[: self.nv]
         if alive_v.all():
-            return Mesh(self.V[: self.nv], faces), changed, None
-        old_to_new = np.full(self.nv, -1, dtype=np.int64)
+            return Mesh(self.V[: self.nv], faces), changed, None, touched
+        new_id = np.full(self.nv, -1, dtype=np.int64)
         keep = np.flatnonzero(alive_v)
-        old_to_new[keep] = np.arange(len(keep))
-        return Mesh(self.V[keep], old_to_new[faces]), changed, old_to_new
+        new_id[keep] = np.arange(len(keep))
+        touched = new_id[touched]
+        return Mesh(self.V[keep], new_id[faces]), changed, new_id[: self.n0], touched[touched >= 0]
 
 
 def _is_degenerate(p: FloatArray) -> bool:
@@ -387,7 +410,7 @@ def apply_split(mesh: Mesh, items: list[SplitItem]) -> EditOutcome:
     """Split each edge and its two faces into four (IDs preserved, new IDs appended)."""
     ed = TopoEditor(mesh, extra_vertices=len(items), extra_faces=2 * len(items))
     res = _run_items(ed, items, _split)
-    out, changed, _ = ed.finish()
+    out, changed, _, touched = ed.finish()
     return EditOutcome(
         mesh=out,
         affected_faces=changed,
@@ -395,6 +418,7 @@ def apply_split(mesh: Mesh, items: list[SplitItem]) -> EditOutcome:
         ids_remapped=False,
         info={"new_vertex_ids": [r["new_id"] for r in res]},
         item_vertices=[r["touched"] for r in res],
+        touched=touched,
     )
 
 
@@ -467,7 +491,7 @@ def apply_collapse(mesh: Mesh, items: list[CollapseItem]) -> EditOutcome:
     """Collapse edges (IDs in the batch refer to the pre-batch numbering), then compact."""
     ed = TopoEditor(mesh, extra_vertices=0, extra_faces=0)
     res = _run_items(ed, items, _collapse)
-    out, changed, old_to_new = ed.finish()
+    out, changed, old_to_new, touched = ed.finish()
     assert old_to_new is not None
     removed = sorted(r["removed"] for r in res)
     info = {
@@ -494,6 +518,8 @@ def apply_collapse(mesh: Mesh, items: list[CollapseItem]) -> EditOutcome:
         ids_remapped=True,
         info=info,
         item_vertices=item_vertices,
+        touched=touched,
+        old_to_new=old_to_new,
     )
 
 
@@ -534,7 +560,7 @@ def apply_flip(mesh: Mesh, items: list[FlipItem]) -> EditOutcome:
     """Flip shared edges (vertex IDs unchanged)."""
     ed = TopoEditor(mesh, extra_vertices=0, extra_faces=0)
     res = _run_items(ed, items, _flip)
-    out, changed, _ = ed.finish()
+    out, changed, _, touched = ed.finish()
     return EditOutcome(
         mesh=out,
         affected_faces=changed,
@@ -542,6 +568,7 @@ def apply_flip(mesh: Mesh, items: list[FlipItem]) -> EditOutcome:
         ids_remapped=False,
         info={"flipped": [{"old": r["old"], "new": r["new"]} for r in res]},
         item_vertices=[r["touched"] for r in res],
+        touched=touched,
     )
 
 
@@ -732,9 +759,8 @@ def apply_cap_band(mesh: Mesh, items: list[CapBandItem]) -> EditOutcome:
     capacity = sum(len(set(it.vertices)) for it in items)
     ed = TopoEditor(mesh, extra_vertices=0, extra_faces=2 * capacity)
     res = _run_items(ed, items, _cap_band)
-    out, changed, old_to_new = ed.finish()
-    if old_to_new is None:
-        old_to_new = np.arange(out.n_vertices, dtype=np.int64)
+    out, changed, remap, touched = ed.finish()
+    old_to_new = np.arange(out.n_vertices, dtype=np.int64) if remap is None else remap
     info: dict[str, Any] = {
         "capped": [
             {"band_faces": r["faces"], "loop_lengths": r["loops"], "cap_faces": r["cap_faces"]}
@@ -751,9 +777,11 @@ def apply_cap_band(mesh: Mesh, items: list[CapBandItem]) -> EditOutcome:
         mesh=out,
         affected_faces=changed,
         topology_changed=True,
-        ids_remapped=bool(info["removed_ids"]),
+        ids_remapped=remap is not None,
         info=info,
         item_vertices=[{int(old_to_new[v]) for v in r["touched"]} for r in res],
+        touched=touched,
+        old_to_new=remap,
     )
 
 
@@ -766,19 +794,42 @@ APPLY = {
 }
 
 
-def gate(outcome: EditOutcome, full_check: bool) -> ValidationReport:
-    """Run the validity gate appropriate for an edit outcome."""
+def gate(
+    outcome: EditOutcome, full_check: bool, parent: Mesh, prior: ShellState
+) -> ValidationReport:
+    """Run the validity gate for an edit outcome; ``prior`` is the parent's shell state."""
     if full_check:
         return validate_full(outcome.mesh)
-    return validate_local(outcome.mesh, outcome.affected_faces, outcome.topology_changed)
+    return validate_local(
+        outcome.mesh,
+        outcome.affected_faces,
+        outcome.topology_changed,
+        parent=parent,
+        prior=prior,
+        touched=outcome.touched,
+        old_to_new=outcome.old_to_new,
+    )
+
+
+def inferred_validation(ws: Workspace, rev: int, report: ValidationReport) -> dict[str, Any]:
+    """Validity record for a child of ``rev`` that passed ``report``.
+
+    The local gate checks everything an edit can change, so a child of a fully valid revision that
+    passes it is valid too; ``export`` relies on this record instead of re-validating.
+    """
+    parent = ws.stats(rev).get("validation", {})
+    if report.scope == "full" or parent.get("valid"):
+        return {"valid": True, "scope": report.scope if report.scope == "full" else "inferred"}
+    return {"valid": None, "scope": report.scope}
 
 
 def run_edit(ws: Workspace, kind: str, raw: Any, full_check: bool = False) -> dict[str, Any]:
     """Parse, apply, validate and commit one edit batch; raise on rejection (nothing written)."""
     items = parse_items(kind, raw)
-    mesh = ws.load()
+    head = ws.head
+    mesh = ws.load(head)
     outcome = APPLY[kind](mesh, items)
-    report = gate(outcome, full_check)
+    report = gate(outcome, full_check, mesh, ws.shell_state(head, mesh))
     if not report.valid:
         bad_faces = sorted(report.faces())
         bad_vertices = set(outcome.mesh.faces[bad_faces].ravel().tolist()) if bad_faces else set()
@@ -795,6 +846,10 @@ def run_edit(ws: Workspace, kind: str, raw: Any, full_check: bool = False) -> di
         ids_remapped=outcome.ids_remapped,
         result=outcome.info,
         patch=[it.model_dump(exclude_none=True) for it in items],
+        parent_mesh=mesh,
+        old_to_new=outcome.old_to_new,
+        shells=report.shells,
+        validation=inferred_validation(ws, head, report),
     )
     return {
         "revision": meta.rev,
