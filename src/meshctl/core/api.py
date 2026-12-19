@@ -1,0 +1,843 @@
+"""Command-level operations: the stable surface shared by the CLI and any future MCP wrapper.
+
+Every function takes plain arguments (plus a :class:`Workspace` where needed) and returns a
+JSON-ready ``dict``; failures raise :class:`~meshctl.core.errors.MeshctlError` subclasses.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from PIL import Image, ImageChops, ImageDraw
+
+from . import diff as diff_mod
+from . import render as rnd
+from . import selection as sel_mod
+from .camera import (
+    Camera,
+    angles_from_direction,
+    direction_from_angles,
+    fit_camera,
+    half_height_for,
+    half_height_from_distance,
+    safe_up,
+)
+from .edits import run_edit
+from .errors import InvalidMeshError, NotFoundError, UsageError
+from .geometry import RayCaster
+from .mesh import FloatArray, IntArray, Mesh, cross, to_float32_grid, unit
+from .stlio import load_stl_soup, weld, write_stl
+from .validate import DEFAULT_LIMIT, validate_full
+from .workspace import Workspace
+
+RenderMode = Literal["clay", "wire", "flat", "selection", "diff"]
+RenderView = Literal["overview", "orbit", "view"]
+
+
+def f32(x: float) -> float:
+    """Shortest decimal that round-trips to the same float32 (compact, exact coordinates)."""
+    return float(str(np.float32(x)))
+
+
+def vec32(v: FloatArray) -> list[float]:
+    """Coordinates as compact float32-exact numbers."""
+    return [f32(x) for x in np.asarray(v).ravel()]
+
+
+# --------------------------------------------------------------------------- workspace setup
+
+
+def init(
+    root: Path, source: Path, units: str = "mm", force: bool = False, limit: int = DEFAULT_LIMIT
+) -> dict[str, Any]:
+    """Load, weld and validate an STL, then create the workspace with it as revision 0."""
+    soup = load_stl_soup(source)
+    mesh = weld(soup)
+    report = validate_full(mesh, limit)
+    if not report.valid:
+        raise InvalidMeshError(
+            f"{source} is not a clean mesh: {report.summary()}", {"validation": report.to_dict()}
+        )
+    Workspace.create(root, mesh, source, units, force)
+    return {
+        "workspace": str(root.resolve()),
+        "revision": 0,
+        "n_vertices": mesh.n_vertices,
+        "n_faces": mesh.n_faces,
+        "welded_corners": int(soup.shape[0] * 3),
+        "validation": {
+            "valid": True,
+            "seconds": report.stats.get("seconds"),
+            "shells": report.stats.get("shells"),
+        },
+    }
+
+
+def info(ws: Workspace, rev: int | None = None) -> dict[str, Any]:
+    """Size, extent, area, volume and topology summary."""
+    r = ws.resolve(rev)
+    mesh = ws.load(r)
+    lo, hi = mesh.bounds()
+    edges = mesh.edges()
+    elen = np.linalg.norm(mesh.vertices[edges[:, 0]] - mesh.vertices[edges[:, 1]], axis=1)
+    shells, _ = mesh.shells()
+    chi = mesh.n_vertices - len(edges) + mesh.n_faces
+    return {
+        "revision": r,
+        "head": ws.head,
+        "units": ws.config().units,
+        "n_vertices": mesh.n_vertices,
+        "n_faces": mesh.n_faces,
+        "n_edges": int(len(edges)),
+        "bbox": {"min": vec32(lo), "max": vec32(hi)},
+        "dimensions": (hi - lo).tolist(),
+        "center": (0.5 * (lo + hi)).tolist(),
+        "surface_area": mesh.area(),
+        "volume": mesh.volume(),
+        "components": shells,
+        "euler_characteristic": int(chi),
+        "genus": int((2 * shells - chi) // 2),
+        "edge_length": {
+            "min": float(elen.min()),
+            "mean": float(elen.mean()),
+            "max": float(elen.max()),
+        },
+    }
+
+
+def validate(ws: Workspace, rev: int | None = None, limit: int = DEFAULT_LIMIT) -> dict[str, Any]:
+    """Full validity gate; raises :class:`InvalidMeshError` with the report when invalid."""
+    r = ws.resolve(rev)
+    report = validate_full(ws.load(r), limit)
+    if not report.valid:
+        raise InvalidMeshError(
+            f"revision {r} is invalid: {report.summary()}",
+            {"revision": r, "validation": report.to_dict()},
+        )
+    return {"revision": r, **report.to_dict()}
+
+
+def export(
+    ws: Workspace,
+    output: Path,
+    ascii: bool = False,
+    rev: int | None = None,
+    limit: int = DEFAULT_LIMIT,
+) -> dict[str, Any]:
+    """Re-validate (as float32, exactly what STL stores) and write the STL."""
+    r = ws.resolve(rev)
+    mesh = ws.load(r)
+    mesh = Mesh(to_float32_grid(mesh.vertices), mesh.faces)
+    report = validate_full(mesh, limit)
+    if not report.valid:
+        raise InvalidMeshError(
+            f"revision {r} failed export validation: {report.summary()}",
+            {"revision": r, "validation": report.to_dict()},
+        )
+    write_stl(mesh, output, ascii)
+    return {
+        "output": str(output.resolve()),
+        "revision": r,
+        "format": "ascii" if ascii else "binary",
+        "n_vertices": mesh.n_vertices,
+        "n_faces": mesh.n_faces,
+        "bytes": output.stat().st_size,
+    }
+
+
+# --------------------------------------------------------------------------- history
+
+
+def _summary(meta: Any) -> str:
+    res = meta.result
+    if meta.command == "move":
+        return f"moved {res.get('moved')} vertices (max {res.get('max_displacement', 0):.4g})"
+    if meta.command == "split-edge":
+        return f"split {len(res.get('new_vertex_ids', []))} edges"
+    if meta.command == "collapse-edge":
+        return f"collapsed {len(res.get('collapsed', []))} edges (IDs remapped)"
+    if meta.command == "flip-edge":
+        return f"flipped {len(res.get('flipped', []))} edges"
+    return meta.command
+
+
+def log(ws: Workspace, all_revisions: bool = False) -> dict[str, Any]:
+    """History of head (oldest first), or every revision with ``all_revisions``."""
+    state = ws.state()
+    if all_revisions:
+        metas = ws.revisions()
+    else:
+        metas = [ws.meta(r) for r in reversed(ws.ancestors(state.head))]
+    return {
+        "head": state.head,
+        "redo": state.redo,
+        "revisions": [
+            {
+                "rev": m.rev,
+                "parent": m.parent,
+                "command": m.command,
+                "timestamp": m.timestamp,
+                "n_vertices": m.n_vertices,
+                "n_faces": m.n_faces,
+                "vertex_delta": m.vertex_delta,
+                "face_delta": m.face_delta,
+                "topology_changed": m.topology_changed,
+                "ids_remapped": m.ids_remapped,
+                "summary": _summary(m),
+            }
+            for m in metas
+        ],
+    }
+
+
+def _moved(ws: Workspace, old: int, new: int) -> dict[str, Any]:
+    meta = ws.meta(new)
+    return {"from": old, "head": new, "n_vertices": meta.n_vertices, "n_faces": meta.n_faces}
+
+
+def undo(ws: Workspace) -> dict[str, Any]:
+    """Move head to its parent."""
+    return _moved(ws, *ws.undo())
+
+
+def redo(ws: Workspace) -> dict[str, Any]:
+    """Re-apply the last undone revision."""
+    return _moved(ws, *ws.redo())
+
+
+def checkout(ws: Workspace, rev: int) -> dict[str, Any]:
+    """Point head at any revision."""
+    return _moved(ws, *ws.checkout(rev))
+
+
+def diff(ws: Workspace, rev_a: int, rev_b: int) -> dict[str, Any]:
+    """Compare two revisions."""
+    return diff_mod.diff(ws.load(rev_a), ws.load(rev_b), rev_a, rev_b)
+
+
+# --------------------------------------------------------------------------- selections
+
+
+def select(
+    ws: Workspace,
+    name: str,
+    *,
+    sphere: tuple[float, float, float, float] | None = None,
+    box: tuple[float, float, float, float, float, float] | None = None,
+    ids: list[int] | None = None,
+    all_vertices: bool = False,
+    rerun: bool = False,
+    mode: sel_mod.Mode = "replace",
+    expand_rings: int = 0,
+) -> dict[str, Any]:
+    """Create or update a named selection on the head revision."""
+    sel_mod.check_name(name)
+    sources = [sphere is not None, box is not None, ids is not None, all_vertices, rerun]
+    if sum(sources) > 1:
+        raise UsageError("give only one of --sphere, --box, --ids, --all, --rerun")
+    if expand_rings < 0:
+        raise UsageError("--expand-rings must be >= 0")
+    mesh = ws.load()
+    warnings: list[str] = []
+    if rerun:
+        old = sel_mod.load(ws, name)
+        cur = np.zeros(0, dtype=np.int64)
+        for op in old.ops:
+            if op.kind == "ids":
+                warnings.append("an --ids step was replayed verbatim (IDs are not spatial)")
+            cur = sel_mod.evaluate_op(mesh, op, cur)
+        ops = old.ops
+    else:
+        if sphere is not None:
+            if sphere[3] <= 0:
+                raise UsageError("sphere radius must be positive")
+            op = sel_mod.SelectOp(
+                mode=mode, kind="sphere", params=list(sphere), expand_rings=expand_rings
+            )
+        elif box is not None:
+            op = sel_mod.SelectOp(
+                mode=mode, kind="box", params=list(box), expand_rings=expand_rings
+            )
+        elif ids is not None:
+            op = sel_mod.SelectOp(
+                mode=mode, kind="ids", params=[float(i) for i in ids], expand_rings=expand_rings
+            )
+        elif all_vertices:
+            op = sel_mod.SelectOp(mode=mode, kind="all", expand_rings=expand_rings)
+        elif expand_rings > 0:
+            op = sel_mod.SelectOp(mode="replace", kind="expand", expand_rings=expand_rings)
+        else:
+            raise UsageError("give one of --sphere, --box, --ids, --all, --rerun or --expand-rings")
+        needs_existing = op.kind == "expand" or op.mode != "replace"
+        exists = (ws.selections_dir / f"{name}.json").is_file()
+        if needs_existing and exists:
+            old, cur = sel_mod.resolve_ids(ws, name)
+            prior_ops = old.ops
+        elif op.kind == "expand":
+            raise NotFoundError(f"selection {name!r} does not exist (nothing to expand)")
+        else:
+            cur, prior_ops = np.zeros(0, dtype=np.int64), []
+        cur = sel_mod.evaluate_op(mesh, op, cur)
+        ops = [*prior_ops, op] if needs_existing else [op]
+    saved = sel_mod.save(ws, name, mesh, cur, ops)
+    out: dict[str, Any] = {
+        "selection": name,
+        "count": saved.count,
+        "revision": saved.revision,
+        "bbox": saved.bbox,
+    }
+    if saved.count:
+        out["centroid"] = vec32(mesh.vertices[cur].mean(axis=0))
+        out["preview_ids"] = saved.vertex_ids[:20]
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+def selections(ws: Workspace) -> dict[str, Any]:
+    """List stored selections with staleness."""
+    out = []
+    for path in sorted(ws.selections_dir.glob("*.json")):
+        out.append(sel_mod.summary(ws, sel_mod.load(ws, path.stem)))
+    return {"head": ws.head, "selections": out}
+
+
+def query(ws: Workspace, name: str, limit: int = 300, with_edges: bool = False) -> dict[str, Any]:
+    """Vertex table ``(id, x, y, z, nx, ny, nz[, neighbors])`` of a selection (capped)."""
+    if limit < 1:
+        raise UsageError("--limit must be >= 1")
+    sel, ids = sel_mod.resolve_ids(ws, name)
+    mesh = ws.load()
+    shown = ids[:limit]
+    normals = mesh.vertex_normals(shown) if len(shown) else np.zeros((0, 3))
+    nbrs = mesh.neighbors(shown) if with_edges and len(shown) else {}
+    columns = ["id", "x", "y", "z", "nx", "ny", "nz"] + (["neighbors"] if with_edges else [])
+    rows = []
+    for vid, p, n in zip(shown.tolist(), mesh.vertices[shown], normals, strict=True):
+        row: list[Any] = [vid, *vec32(p), *[round(float(c), 4) for c in n]]
+        if with_edges:
+            row.append(nbrs[vid])
+        rows.append(row)
+    return {
+        "selection": name,
+        "revision": ws.head,
+        "count": len(ids),
+        "returned": len(rows),
+        "truncated": len(ids) > limit,
+        "columns": columns,
+        "rows": rows,
+    }
+
+
+# --------------------------------------------------------------------------- editing
+
+
+def edit(ws: Workspace, kind: str, raw: Any, full_check: bool = False) -> dict[str, Any]:
+    """Apply one batch of ``move``/``split-edge``/``collapse-edge``/``flip-edge``."""
+    return run_edit(ws, kind, raw, full_check)
+
+
+# --------------------------------------------------------------------------- rendering
+
+
+def _output_path(ws: Workspace, output: Path | None, stem: str) -> Path:
+    if output is not None:
+        if output.suffix.lower() != ".png":
+            raise UsageError("output image must end in .png")
+        return output
+    n = 1
+    while (path := ws.renders_dir / f"{stem}-{n:03d}.png").exists():
+        n += 1
+    return path
+
+
+def _focus(
+    ws: Workspace,
+    mesh: Mesh,
+    rev: int,
+    selection: str | None,
+    target: tuple[float, float, float] | None,
+) -> tuple[FloatArray, FloatArray | None, float, IntArray | None]:
+    """Target point, outward direction (or None), natural radius and selection IDs."""
+    diag = mesh.diagonal()
+    if selection is not None:
+        _, ids = sel_mod.resolve_ids(ws, selection, rev)
+        if len(ids) == 0:
+            raise UsageError(f"selection {selection!r} is empty")
+        pts = mesh.vertices[ids]
+        center = pts.mean(axis=0) if target is None else np.array(target, dtype=np.float64)
+        normal = unit(mesh.vertex_normals(ids).sum(axis=0))
+        radius = float(np.sqrt(((pts - center) ** 2).sum(axis=1)).max()) * 1.25
+        return center, (normal if normal.any() else None), max(radius, 0.02 * diag), ids
+    if target is not None:
+        p = np.array(target, dtype=np.float64)
+        nearest = int(np.argmin(((mesh.vertices - p) ** 2).sum(axis=1)))
+        normal = mesh.vertex_normals(np.array([nearest]))[0]
+        return p, normal, 0.08 * diag, None
+    lo, hi = mesh.bounds()
+    return 0.5 * (lo + hi), None, 0.5 * diag, None
+
+
+def render(
+    ws: Workspace,
+    *,
+    mode: RenderMode = "clay",
+    view: RenderView = "overview",
+    selection: str | None = None,
+    target: tuple[float, float, float] | None = None,
+    azimuth: float | None = None,
+    elevation: float | None = None,
+    distance: float | None = None,
+    radius: float | None = None,
+    against: int | None = None,
+    size: int | None = None,
+    ticks: bool = False,
+    perspective: bool = False,
+    rev: int | None = None,
+    output: Path | None = None,
+) -> dict[str, Any]:
+    """Render a contact sheet or single view to PNG plus a pickable sidecar JSON."""
+    r = ws.resolve(rev)
+    mesh = ws.load(r)
+    units = ws.config().units
+    if mode == "selection" and selection is None:
+        raise UsageError("--mode selection needs --selection NAME")
+    if perspective and view == "overview":
+        raise UsageError("overview sheets are orthographic; use --view view or orbit")
+    center, normal, natural, ids = _focus(ws, mesh, r, selection, target)
+
+    style = rnd.Style(flat=mode == "flat", wire=mode == "wire")
+    legend = None
+    extra: dict[str, Any] = {}
+    if mode == "selection":
+        assert ids is not None
+        mask = np.zeros(mesh.n_vertices, dtype=bool)
+        mask[ids] = True
+        face_rgb = np.tile(np.round(np.array(rnd.CLAY) * 255).astype(np.uint8), (mesh.n_faces, 1))
+        face_rgb[mask[mesh.faces].any(axis=1)] = rnd.HIGHLIGHT
+        style.face_rgb = face_rgb
+        style.points = mesh.vertices[ids] if len(ids) <= 5000 else None
+    elif mode == "diff":
+        if against is None:
+            against = ws.meta(r).parent
+            if against is None:
+                raise UsageError("revision 0 has no parent; pass --against REV")
+        values, method = diff_mod.deviation(mesh, ws.load(against))
+        vmax = float(np.abs(values).max())
+        style.vertex_rgb = rnd.diverging_rgb(values / vmax if vmax > 0 else values)
+        caption = (
+            f"signed deviation vs rev {against} ({method.replace('_', ' ')}): "
+            "red = outward, blue = inward"
+        )
+        legend = rnd.Legend(vmax=vmax, caption=caption, units=units)
+        extra = {"against": against, "method": method, "max_abs_deviation": vmax}
+
+    if azimuth is not None or elevation is not None:
+        az, el = azimuth or 0.0, elevation or 0.0
+    elif normal is not None and view != "overview":
+        az, el = angles_from_direction(normal)
+    else:
+        az, el = 0.0, 0.0
+    if distance is not None:
+        half = half_height_from_distance(distance)
+    else:
+        half = radius if radius is not None else natural
+
+    if view == "overview":
+        tile = size or 512
+        cams = rnd.overview_cameras(mesh, tile)
+        cols = 3
+    elif view == "orbit":
+        tile = size or 384
+        cams = rnd.orbit_cameras(
+            mesh, center, az, el, half_height_for(half, tile, tile), tile, not perspective
+        )
+        cols = 3
+    else:
+        tile = size or 800
+        cams = rnd.single_camera(
+            mesh, center, az, el, half_height_for(half, tile, tile), tile, tile, not perspective
+        )
+        cols = 1
+    tiles = rnd.render_tiles(mesh, cams, style)
+    header = f"meshctl rev {r} | {mode} | {view}" + (
+        f" | selection {selection}" if selection else ""
+    )
+    image, viewports = rnd.compose(tiles, cols, header, units, ticks, legend)
+    path = _output_path(ws, output, f"{view}-{mode}-r{r}")
+    meta_path = rnd.save_with_sidecar(
+        image,
+        path,
+        {
+            "kind": "render",
+            "revision": r,
+            "mode": mode,
+            "view": view,
+            "units": units,
+            "selection": selection,
+            **extra,
+            "tiles": rnd.tiles_sidecar(tiles, viewports),
+        },
+    )
+    return {
+        "image": str(path.resolve()),
+        "meta": str(meta_path.resolve()),
+        "revision": r,
+        "mode": mode,
+        "view": view,
+        "width": image.width,
+        "height": image.height,
+        "tiles": [
+            {"name": t.name, "viewport": vp, "pixel_size": t.camera.pixel_size()}
+            for t, vp in zip(tiles, viewports, strict=True)
+        ],
+        **extra,
+    }
+
+
+def render_ids(
+    ws: Workspace,
+    name: str,
+    *,
+    max_vertices: int = 200,
+    azimuth: float | None = None,
+    elevation: float | None = None,
+    size: int = 1024,
+    rev: int | None = None,
+    output: Path | None = None,
+) -> dict[str, Any]:
+    """Zoomed wireframe of a small selection with each visible vertex labelled by ID."""
+    r = ws.resolve(rev)
+    mesh = ws.load(r)
+    _, ids = sel_mod.resolve_ids(ws, name, r)
+    if len(ids) == 0:
+        raise UsageError(f"selection {name!r} is empty")
+    if len(ids) > max_vertices:
+        raise UsageError(
+            f"selection {name!r} has {len(ids)} vertices; render-ids is capped at "
+            f"{max_vertices} (shrink the selection or pass --max)"
+        )
+    pts = mesh.vertices[ids]
+    if azimuth is not None or elevation is not None:
+        to_cam, up = direction_from_angles(azimuth or 0.0, elevation or 0.0)
+    else:
+        to_cam = unit(mesh.vertex_normals(ids).sum(axis=0))
+        if not to_cam.any():
+            to_cam = np.array([0.0, -1.0, 0.0])
+        up = safe_up(to_cam, np.array([0.0, 0.0, 1.0]))
+    fids = mesh.faces_touching(ids)
+    ring = mesh.faces[fids]
+    elen = np.linalg.norm(mesh.vertices[ring] - mesh.vertices[np.roll(ring, 1, axis=1)], axis=2)
+    clr = rnd.clearance(mesh, pts.mean(axis=0))
+    cam = fit_camera(pts, to_cam, up, size, size, clr, margin=0.35)
+    cam.parallel_scale = max(cam.parallel_scale, 2.5 * float(elen.mean()))
+    tiles = rnd.render_tiles(
+        mesh,
+        [("ids", f"selection {name}: {len(ids)} vertices", cam)],
+        rnd.Style(wire=True),
+        want_depth=True,
+    )
+    tile = tiles[0]
+    u, v, z = cam.project(pts)
+    depth = tile.depth
+    assert depth is not None
+    tol = max(6.0 * cam.pixel_size(), 1e-9 * mesh.diagonal())
+    visible = np.zeros(len(ids), dtype=bool)
+    for k in range(len(ids)):
+        iu, iv = int(math.floor(u[k])), int(math.floor(v[k]))
+        if 0 <= iu < size and 0 <= iv < size:
+            win = depth[max(iv - 1, 0) : iv + 2, max(iu - 1, 0) : iu + 2]
+            visible[k] = z[k] <= float(win.min()) + tol
+    header = f"meshctl rev {r} | render-ids | selection {name}"
+    image, viewports = rnd.compose(tiles, 1, header, ws.config().units, False)
+    x0, y0 = viewports[0][:2]
+    vis = np.flatnonzero(visible)
+    rnd.draw_id_labels(
+        image, [(x0 + float(u[k]), y0 + float(v[k])) for k in vis], [int(ids[k]) for k in vis]
+    )
+    path = _output_path(ws, output, f"ids-{name}-r{r}")
+    labels = [
+        {
+            "id": int(i),
+            "u": round(x0 + float(uu), 1),
+            "v": round(y0 + float(vv), 1),
+            "visible": bool(vis_),
+        }
+        for i, uu, vv, vis_ in zip(ids, u, v, visible, strict=True)
+    ]
+    meta_path = rnd.save_with_sidecar(
+        image,
+        path,
+        {
+            "kind": "render",
+            "revision": r,
+            "mode": "wire",
+            "view": "render-ids",
+            "units": ws.config().units,
+            "selection": name,
+            "tiles": rnd.tiles_sidecar(tiles, viewports),
+            "labels": labels,
+        },
+    )
+    return {
+        "image": str(path.resolve()),
+        "meta": str(meta_path.resolve()),
+        "revision": r,
+        "count": int(len(ids)),
+        "visible": [int(i) for i in ids[visible]],
+        "hidden": [int(i) for i in ids[~visible]],
+        "pixel_size": cam.pixel_size(),
+    }
+
+
+def _slice_frame(
+    axis: str | None, normal: tuple[float, float, float] | None
+) -> tuple[FloatArray, FloatArray, FloatArray, str]:
+    """Plane normal plus in-image axes ``(n, u, v, description)``."""
+    if (axis is None) == (normal is None):
+        raise UsageError("give exactly one of --axis or --normal")
+    presets = {
+        "x": ((1, 0, 0), (1, 0, 0), (0, 0, 1)),
+        "y": ((0, 1, 0), (0, -1, 0), (0, 0, 1)),
+        "z": ((0, 0, 1), (0, 0, 1), (0, 1, 0)),
+    }
+    if axis is not None:
+        n, to_cam, up = (np.array(a, dtype=np.float64) for a in presets[axis])
+    else:
+        n = unit(np.array(normal, dtype=np.float64))
+        if not n.any():
+            raise UsageError("--normal must be non-zero")
+        to_cam, up = n, safe_up(n, np.array([0.0, 0.0, 1.0]))
+    fwd = -to_cam
+    u_axis = unit(cross(fwd, up))
+    v_axis = cross(u_axis, fwd)
+    names = {0: "X", 1: "Y", 2: "Z"}
+
+    def describe(a: FloatArray) -> str:
+        i = int(np.argmax(np.abs(a)))
+        if abs(abs(a[i]) - 1) < 1e-12:
+            return ("+" if a[i] > 0 else "-") + names[i]
+        return "(" + ", ".join(f"{c:.3f}" for c in a) + ")"
+
+    frame = f"normal {describe(n)}, u = {describe(u_axis)}, v = {describe(v_axis)}"
+    return n, u_axis, v_axis, frame
+
+
+def slice_(
+    ws: Workspace,
+    *,
+    axis: str | None = None,
+    normal: tuple[float, float, float] | None = None,
+    through: tuple[float, float, float] | None = None,
+    selection: str | None = None,
+    extent: float | None = None,
+    size: int = 1024,
+    rev: int | None = None,
+    output: Path | None = None,
+) -> dict[str, Any]:
+    """Render the planar cross-section through a point as a filled 2D profile."""
+    r = ws.resolve(rev)
+    mesh = ws.load(r)
+    units = ws.config().units
+    n, ua, va, frame = _slice_frame(axis, normal)
+    origin, _, _, _ = _focus(ws, mesh, r, selection, through)
+    segs, fids, keys = rnd.plane_section(mesh, origin, n)
+    if len(segs) == 0:
+        raise UsageError("the plane does not intersect the mesh")
+    pu, pv = segs @ ua, segs @ va  # (k, 2) each
+    ou, ov = float(origin @ ua), float(origin @ va)
+    if extent is not None:
+        if extent <= 0:
+            raise UsageError("--extent must be positive")
+        umin, umax, vmin, vmax = ou - extent / 2, ou + extent / 2, ov - extent / 2, ov + extent / 2
+    else:
+        umin, umax, vmin, vmax = pu.min(), pu.max(), pv.min(), pv.max()
+        pad = 0.06 * max(umax - umin, vmax - vmin, 1e-9)
+        umin, umax, vmin, vmax = umin - pad, umax + pad, vmin - pad, vmax + pad
+    left, top, right, bottom = 64, rnd.HEADER_H + 8, 16, 40
+    draw_w, draw_h = size - left - right, size - top - bottom
+    scale = min(draw_w / (umax - umin), draw_h / (vmax - vmin))
+    cu, cv = 0.5 * (umin + umax), 0.5 * (vmin + vmax)
+    umin, vmax = cu - draw_w / 2 / scale, cv + draw_h / 2 / scale
+
+    def to_px(uu: Any, vv: Any) -> tuple[Any, Any]:
+        return left + (uu - umin) * scale, top + (vmax - vv) * scale
+
+    loops = rnd.chain_loops(keys)
+    img = Image.new("RGB", (size, size), rnd.BG)
+    fill = Image.new("1", (size, size), 0)
+    for loop in loops:
+        poly = [to_px(pu[s, k], pv[s, k]) for s, k in loop]
+        if len(poly) >= 3:
+            layer = Image.new("1", (size, size), 0)
+            ImageDraw.Draw(layer).polygon(poly, fill=1)
+            fill = ImageChops.logical_xor(fill, layer)
+    material = tuple(int(c * 255 * 0.8) for c in rnd.CLAY)
+    img.paste(Image.new("RGB", (size, size), material), mask=fill)
+    draw = ImageDraw.Draw(img)
+    step = rnd.nice_length((umax - umin) / 6)
+    f = rnd.font(11)
+    for g in np.arange(math.ceil(umin / step) * step, umin + draw_w / scale, step):
+        x, _ = to_px(g, 0)
+        draw.line((x, top, x, top + draw_h), fill=(70, 76, 88), width=1)
+        draw.text((x - 12, top + draw_h + 4), rnd.fmt_len(round(g, 9)), font=f, fill=rnd.TEXT)
+    for g in np.arange(math.ceil((vmax - draw_h / scale) / step) * step, vmax, step):
+        _, y = to_px(0, g)
+        draw.line((left, y, left + draw_w, y), fill=(70, 76, 88), width=1)
+        draw.text((4, y - 7), rnd.fmt_len(round(g, 9)), font=f, fill=rnd.TEXT)
+    x0, y0 = to_px(pu[:, 0], pv[:, 0])
+    x1, y1 = to_px(pu[:, 1], pv[:, 1])
+    for a, b, c, d in zip(x0, y0, x1, y1, strict=True):
+        draw.line((a, b, c, d), fill=(255, 196, 90), width=2)
+    tx, ty = to_px(ou, ov)
+    draw.line((tx - 9, ty, tx + 9, ty), fill=(90, 220, 255), width=2)
+    draw.line((tx, ty - 9, tx, ty + 9), fill=(90, 220, 255), width=2)
+    draw.rectangle((left, top, left + draw_w, top + draw_h), outline=(120, 126, 138))
+    offset = float(origin @ n)
+    draw.text(
+        (6, 4),
+        f"meshctl rev {r} | slice | {frame} | plane offset {offset:.6g} {units}",
+        font=rnd.font(13),
+        fill=rnd.TEXT,
+    )
+    draw.text(
+        (left + draw_w - 140, top + draw_h + 20),
+        f"grid {rnd.fmt_len(step)} {units}",
+        font=f,
+        fill=rnd.TEXT,
+    )
+    path = _output_path(ws, output, f"slice-r{r}")
+    seg_len = np.linalg.norm(segs[:, 1] - segs[:, 0], axis=1)
+    meta_path = rnd.save_with_sidecar(
+        img,
+        path,
+        {
+            "kind": "slice",
+            "revision": r,
+            "units": units,
+            "plane": {
+                "origin": origin.tolist(),
+                "normal": n.tolist(),
+                "u_axis": ua.tolist(),
+                "v_axis": va.tolist(),
+            },
+            "mapping": {
+                "left": left,
+                "top": top,
+                "u_min": umin,
+                "v_max": vmax,
+                "px_per_unit": scale,
+            },
+        },
+    )
+    return {
+        "image": str(path.resolve()),
+        "meta": str(meta_path.resolve()),
+        "revision": r,
+        "plane": {"origin": vec32(origin), "normal": n.tolist(), "frame": frame},
+        "segments": int(len(segs)),
+        "loops": len(loops),
+        "contour_length": float(seg_len.sum()),
+        "bounds_uv": {
+            "u": [float(pu.min()), float(pu.max())],
+            "v": [float(pv.min()), float(pv.max())],
+        },
+        "px_per_unit": scale,
+    }
+
+
+# --------------------------------------------------------------------------- picking
+
+
+def _face_hit_info(mesh: Mesh, face: int, point: FloatArray) -> dict[str, Any]:
+    tri = mesh.faces[face]
+    corners = mesh.vertices[tri]
+    k = int(np.argmin(((corners - point) ** 2).sum(axis=1)))
+    c = cross(corners[1] - corners[0], corners[2] - corners[0])
+    return {
+        "point": [float(x) for x in point],
+        "face": int(face),
+        "vertex": int(tri[k]),
+        "vertex_point": vec32(corners[k]),
+        "vertex_distance": float(np.linalg.norm(corners[k] - point)),
+        "normal": [round(float(x), 5) for x in unit(c)],
+    }
+
+
+def pick(ws: Workspace, meta_path: Path, coords: list[float]) -> dict[str, Any]:
+    """Map image pixels (from a render or slice sidecar) back to mesh surface points."""
+    if len(coords) == 0 or len(coords) % 2:
+        raise UsageError("pass pixel coordinates as pairs: U V [U V ...]")
+    if not meta_path.is_file():
+        raise NotFoundError(f"render metadata not found: {meta_path}")
+    meta = json.loads(meta_path.read_text())
+    rev = int(meta["revision"])
+    mesh = ws.load(rev)
+    pixels = [(coords[i], coords[i + 1]) for i in range(0, len(coords), 2)]
+    out: dict[str, Any] = {"revision": rev, "picks": []}
+    if rev != ws.head:
+        out["warning"] = f"image shows revision {rev}; head is {ws.head}"
+    if meta.get("kind") == "slice":
+        plane, mp = meta["plane"], meta["mapping"]
+        origin, n = np.array(plane["origin"]), np.array(plane["normal"])
+        ua, va = np.array(plane["u_axis"]), np.array(plane["v_axis"])
+        segs, fids, _ = rnd.plane_section(mesh, origin, n)
+        su, sv = segs @ ua, segs @ va
+        for u, v in pixels:
+            pu = mp["u_min"] + (u + 0.5 - mp["left"]) / mp["px_per_unit"]
+            pv = mp["v_max"] - (v + 0.5 - mp["top"]) / mp["px_per_unit"]
+            p3 = origin + (pu - origin @ ua) * ua + (pv - origin @ va) * va
+            du, dv = su[:, 1] - su[:, 0], sv[:, 1] - sv[:, 0]
+            ll = du * du + dv * dv
+            t = np.clip(
+                ((pu - su[:, 0]) * du + (pv - sv[:, 0]) * dv) / np.where(ll > 0, ll, 1), 0, 1
+            )
+            d2 = (su[:, 0] + t * du - pu) ** 2 + (sv[:, 0] + t * dv - pv) ** 2
+            k = int(np.argmin(d2))
+            q = segs[k, 0] + t[k] * (segs[k, 1] - segs[k, 0])
+            out["picks"].append(
+                {
+                    "pixel": [u, v],
+                    "plane_point": p3.tolist(),
+                    "contour_distance": float(math.sqrt(d2[k])),
+                    **_face_hit_info(mesh, int(fids[k]), q),
+                }
+            )
+        return out
+    caster = RayCaster(mesh.vertices, mesh.faces)
+    for u, v in pixels:
+        tile = next(
+            (
+                t
+                for t in meta["tiles"]
+                if t["viewport"][0] <= u < t["viewport"][0] + t["viewport"][2]
+                and t["viewport"][1] <= v < t["viewport"][1] + t["viewport"][3]
+            ),
+            None,
+        )
+        if tile is None:
+            out["picks"].append({"pixel": [u, v], "hit": False, "reason": "outside every tile"})
+            continue
+        cam = Camera.from_dict(tile["camera"])
+        x0, y0 = tile["viewport"][:2]
+        origin, direction = cam.ray(u - x0 + 0.5, v - y0 + 0.5)
+        hit = caster.cast(origin, direction)
+        entry: dict[str, Any] = {"pixel": [u, v], "tile": tile["name"]}
+        if hit is None:
+            out["picks"].append({**entry, "hit": False, "reason": "background"})
+            continue
+        t, face = hit
+        point = origin + t * direction
+        out["picks"].append(
+            {
+                **entry,
+                "hit": True,
+                **_face_hit_info(mesh, face, point),
+                "pixel_size": cam.pixel_size(),
+            }
+        )
+    return out

@@ -1,0 +1,593 @@
+"""Typer command-line front end. All logic lives in :mod:`meshctl.core`; this module only
+parses arguments, calls :mod:`meshctl.core.api` and prints text or compact JSON.
+
+Exit codes: 0 ok, 1 error (missing workspace/revision/selection, stale selection, internal),
+2 usage/input error, 3 invalid mesh or rejected edit.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import math
+import sys
+from collections.abc import Callable
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, Any
+
+import numpy as np
+import typer
+
+from .core import api
+from .core.errors import EXIT_ERROR, MeshctlError, UsageError
+from .core.workspace import DEFAULT_DIRNAME, Workspace
+
+app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    pretty_exceptions_enable=False,
+    rich_markup_mode=None,
+    help="Inspect and directly edit clean, watertight STL meshes (headless, LLM-friendly).",
+)
+
+JsonOpt = Annotated[bool, typer.Option("--json", help="Compact JSON on stdout.")]
+RevOpt = Annotated[int | None, typer.Option("--rev", help="Revision to use (default: head).")]
+OutOpt = Annotated[Path | None, typer.Option("--output", "-o", help="Output PNG path.")]
+FileOpt = Annotated[Path | None, typer.Option("--file", "-f", help="JSON patch file.")]
+StdinOpt = Annotated[bool, typer.Option("--stdin", help="Read the JSON patch from stdin.")]
+FullOpt = Annotated[bool, typer.Option("--full-check", help="Validate the whole mesh.")]
+
+
+class Mode(StrEnum):
+    CLAY = "clay"
+    WIRE = "wire"
+    FLAT = "flat"
+    SELECTION = "selection"
+    DIFF = "diff"
+
+
+class View(StrEnum):
+    OVERVIEW = "overview"
+    ORBIT = "orbit"
+    VIEW = "view"
+
+
+class Axis(StrEnum):
+    X = "x"
+    Y = "y"
+    Z = "z"
+
+
+class SelMode(StrEnum):
+    REPLACE = "replace"
+    ADD = "add"
+    SUBTRACT = "subtract"
+    INTERSECT = "intersect"
+
+
+# --------------------------------------------------------------------------- output helpers
+
+
+def _clean(obj: Any) -> Any:
+    """Make values JSON-safe: numpy scalars, 9 significant digits, NaN/Inf -> null."""
+    if isinstance(obj, dict):
+        return {str(k): _clean(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_clean(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return _clean(obj.tolist())
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        x = float(obj)
+        return float(f"{x:.9g}") if math.isfinite(x) else None
+    return obj
+
+
+def _scalar(v: Any) -> str:
+    if isinstance(v, float):
+        return f"{v:.6g}"
+    if isinstance(v, list) and all(not isinstance(x, (dict, list)) for x in v):
+        return "[" + ", ".join(_scalar(x) for x in v) + "]"
+    return str(v)
+
+
+def _text(obj: Any, indent: int = 0) -> list[str]:
+    pad = " " * indent
+    lines: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, dict):
+                lines.append(f"{pad}{k}:")
+                lines += _text(v, indent + 2)
+            elif isinstance(v, list) and v and any(isinstance(x, (dict, list)) for x in v):
+                lines.append(f"{pad}{k}:")
+                for item in v:
+                    if isinstance(item, dict):
+                        lines.append(
+                            pad
+                            + "  - "
+                            + ", ".join(f"{ik}={_scalar(iv)}" for ik, iv in item.items())
+                        )
+                    else:
+                        lines.append(pad + "  - " + _scalar(item))
+            else:
+                lines.append(f"{pad}{k}: {_scalar(v)}")
+    else:
+        lines.append(pad + _scalar(obj))
+    return lines
+
+
+def emit(
+    data: dict[str, Any], json_out: bool, text: Callable[[dict[str, Any]], str] | None = None
+) -> None:
+    """Print a successful result."""
+    data = _clean(data)
+    if json_out:
+        sys.stdout.write(json.dumps({"ok": True, **data}, separators=(",", ":")) + "\n")
+    else:
+        sys.stdout.write((text(data) if text else "\n".join(_text(data))) + "\n")
+
+
+def _fail(err: dict[str, Any], json_out: bool, exit_code: int) -> None:
+    err = _clean(err)
+    if json_out:
+        sys.stdout.write(json.dumps({"ok": False, "error": err}, separators=(",", ":")) + "\n")
+    else:
+        sys.stderr.write(f"error: {err.get('message')}\n")
+        rest = {k: v for k, v in err.items() if k not in ("message", "code")}
+        if rest:
+            sys.stderr.write("\n".join(_text(rest, 2)) + "\n")
+    raise typer.Exit(exit_code)
+
+
+def handled[F: Callable[..., Any]](fn: F) -> F:
+    """Convert exceptions into the error envelope and exit code."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        json_out = bool(kwargs.get("json_out", False))
+        try:
+            return fn(*args, **kwargs)
+        except MeshctlError as exc:
+            _fail(exc.to_dict(), json_out, exc.exit_code)
+        except (typer.Exit, typer.Abort):
+            raise
+        except Exception as exc:  # noqa: BLE001 - last-resort envelope for agents
+            _fail(
+                {"code": "internal", "message": f"{type(exc).__name__}: {exc}"},
+                json_out,
+                EXIT_ERROR,
+            )
+
+    return wrapper  # type: ignore[return-value]
+
+
+def _ws(ctx: typer.Context) -> Workspace:
+    return Workspace.open(ctx.obj)
+
+
+def _read_patch(file: Path | None, stdin: bool) -> Any:
+    if (file is None) == (not stdin):
+        raise UsageError("give exactly one of --file PATH or --stdin")
+    text = sys.stdin.read() if stdin else Path(file).read_text()  # type: ignore[arg-type]
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise UsageError(f"invalid JSON patch: {exc}") from exc
+
+
+@app.callback()
+def main(
+    ctx: typer.Context,
+    workspace: Annotated[
+        Path,
+        typer.Option("--workspace", "-w", envvar="MESHCTL_WORKSPACE", help="Workspace directory."),
+    ] = Path(DEFAULT_DIRNAME),
+) -> None:
+    """meshctl: headless mesh inspection and validated direct editing."""
+    ctx.obj = workspace
+
+
+# --------------------------------------------------------------------------- workspace / history
+
+
+@app.command()
+@handled
+def init(
+    ctx: typer.Context,
+    input: Annotated[Path, typer.Argument(help="Clean (closed, manifold) STL file.")],
+    units: Annotated[str, typer.Option(help="Unit label for scale bars and reports.")] = "mm",
+    force: Annotated[bool, typer.Option(help="Replace an existing workspace.")] = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Weld and validate an STL and store it as revision 0 (rejects invalid meshes)."""
+    emit(api.init(ctx.obj, input, units, force), json_out)
+
+
+@app.command()
+@handled
+def info(ctx: typer.Context, rev: RevOpt = None, json_out: JsonOpt = False) -> None:
+    """Counts, bounding box, area, volume, components and edge lengths."""
+    emit(api.info(_ws(ctx), rev), json_out)
+
+
+@app.command()
+@handled
+def validate(
+    ctx: typer.Context,
+    rev: RevOpt = None,
+    limit: Annotated[int, typer.Option(help="Max element IDs listed per issue.")] = 20,
+    json_out: JsonOpt = False,
+) -> None:
+    """Run the full validity gate (exit 3 with failing element IDs when invalid)."""
+    emit(api.validate(_ws(ctx), rev, limit), json_out)
+
+
+@app.command()
+@handled
+def export(
+    ctx: typer.Context,
+    output: Annotated[Path, typer.Argument(help="Output .stl path.")],
+    ascii: Annotated[bool, typer.Option("--ascii", help="Write ASCII STL.")] = False,
+    rev: RevOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Re-validate and write the mesh as binary (default) or ASCII STL."""
+    emit(api.export(_ws(ctx), output, ascii, rev), json_out)
+
+
+def _log_text(d: dict[str, Any]) -> str:
+    lines = [f"head: {d['head']}" + (f"  redo: {d['redo']}" if d["redo"] else "")]
+    for r in d["revisions"]:
+        mark = "*" if r["rev"] == d["head"] else " "
+        lines.append(
+            f"{mark} {r['rev']:>4}  parent={r['parent']}  {r['timestamp']}  "
+            f"V={r['n_vertices']} ({r['vertex_delta']:+d}) F={r['n_faces']} "
+            f"({r['face_delta']:+d})  {r['summary']}"
+        )
+    return "\n".join(lines)
+
+
+@app.command()
+@handled
+def log(
+    ctx: typer.Context,
+    all: Annotated[
+        bool, typer.Option("--all", help="Every revision, not just head's ancestry.")
+    ] = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Revision history."""
+    emit(api.log(_ws(ctx), all), json_out, _log_text)
+
+
+@app.command()
+@handled
+def undo(ctx: typer.Context, json_out: JsonOpt = False) -> None:
+    """Move head to its parent revision."""
+    emit(api.undo(_ws(ctx)), json_out)
+
+
+@app.command()
+@handled
+def redo(ctx: typer.Context, json_out: JsonOpt = False) -> None:
+    """Re-apply the most recently undone revision."""
+    emit(api.redo(_ws(ctx)), json_out)
+
+
+@app.command()
+@handled
+def checkout(
+    ctx: typer.Context, rev: Annotated[int, typer.Argument()], json_out: JsonOpt = False
+) -> None:
+    """Point head at any revision (later edits branch from it)."""
+    emit(api.checkout(_ws(ctx), rev), json_out)
+
+
+@app.command()
+@handled
+def diff(
+    ctx: typer.Context,
+    rev_a: Annotated[int, typer.Argument()],
+    rev_b: Annotated[int, typer.Argument()],
+    json_out: JsonOpt = False,
+) -> None:
+    """Count deltas plus vertex displacement (same topology) or surface distance."""
+    emit(api.diff(_ws(ctx), rev_a, rev_b), json_out)
+
+
+# --------------------------------------------------------------------------- rendering
+
+
+Vec3Opt = tuple[float, float, float] | None
+
+
+@app.command()
+@handled
+def render(
+    ctx: typer.Context,
+    mode: Annotated[Mode, typer.Option(help="clay | wire | flat | selection | diff")] = Mode.CLAY,
+    view: Annotated[
+        View, typer.Option(help="overview (6 views) | orbit (3x3) | view (single)")
+    ] = View.OVERVIEW,
+    selection: Annotated[
+        str | None, typer.Option(help="Named selection to frame/highlight.")
+    ] = None,
+    target: Annotated[Vec3Opt, typer.Option(help="Target point X Y Z.")] = None,
+    azimuth: Annotated[
+        float | None, typer.Option(help="Degrees; 0 = from -Y, 90 = from +X.")
+    ] = None,
+    elevation: Annotated[float | None, typer.Option(help="Degrees; 90 = from +Z.")] = None,
+    distance: Annotated[float | None, typer.Option(help="Camera distance (sets zoom).")] = None,
+    radius: Annotated[
+        float | None, typer.Option(help="Half-extent to frame around target.")
+    ] = None,
+    against: Annotated[int | None, typer.Option(help="Reference revision for --mode diff.")] = None,
+    size: Annotated[int | None, typer.Option(help="Tile size in pixels.")] = None,
+    ticks: Annotated[bool, typer.Option("--ticks", help="Pixel-coordinate ticks.")] = False,
+    perspective: Annotated[bool, typer.Option("--perspective", help="Perspective camera.")] = False,
+    rev: RevOpt = None,
+    output: OutOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Render shaded views to PNG plus a sidecar JSON usable by `pick`."""
+    emit(
+        api.render(
+            _ws(ctx),
+            mode=mode.value,
+            view=view.value,
+            selection=selection,
+            target=target,
+            azimuth=azimuth,
+            elevation=elevation,
+            distance=distance,
+            radius=radius,
+            against=against,
+            size=size,
+            ticks=ticks,
+            perspective=perspective,
+            rev=rev,
+            output=output,
+        ),
+        json_out,
+    )
+
+
+def _pick_text(d: dict[str, Any]) -> str:
+    lines = [f"revision {d['revision']}" + (f"  ({d['warning']})" if "warning" in d else "")]
+    for p in d["picks"]:
+        px = f"({p['pixel'][0]:g}, {p['pixel'][1]:g})"
+        if p.get("hit") is False:
+            lines.append(f"{px}: no hit ({p['reason']})")
+            continue
+        where = f" tile={p['tile']}" if "tile" in p else ""
+        lines.append(
+            f"{px}{where}: point={_scalar(p['point'])} face={p['face']} "
+            f"vertex={p['vertex']} (d={p['vertex_distance']:.4g}) "
+            f"normal={_scalar(p['normal'])}"
+        )
+    return "\n".join(lines)
+
+
+@app.command()
+@handled
+def pick(
+    ctx: typer.Context,
+    meta: Annotated[Path, typer.Argument(help="Sidecar JSON written next to a render/slice.")],
+    coords: Annotated[list[float], typer.Argument(help="Pixel pairs: U V [U V ...].")],
+    json_out: JsonOpt = False,
+) -> None:
+    """Ray-cast image pixels back onto the mesh (contact-sheet tiles handled automatically)."""
+    emit(api.pick(_ws(ctx), meta, coords), json_out, _pick_text)
+
+
+@app.command("render-ids")
+@handled
+def render_ids(
+    ctx: typer.Context,
+    selection: Annotated[str, typer.Argument(help="Named selection (small).")],
+    max_vertices: Annotated[int, typer.Option("--max", help="Vertex cap.")] = 200,
+    azimuth: Annotated[float | None, typer.Option()] = None,
+    elevation: Annotated[float | None, typer.Option()] = None,
+    size: Annotated[int, typer.Option(help="Image size in pixels.")] = 1024,
+    rev: RevOpt = None,
+    output: OutOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Zoomed wireframe with each visible selected vertex labelled by its ID."""
+    emit(
+        api.render_ids(
+            _ws(ctx),
+            selection,
+            max_vertices=max_vertices,
+            azimuth=azimuth,
+            elevation=elevation,
+            size=size,
+            rev=rev,
+            output=output,
+        ),
+        json_out,
+    )
+
+
+@app.command("slice")
+@handled
+def slice_cmd(
+    ctx: typer.Context,
+    axis: Annotated[Axis | None, typer.Option(help="Plane normal axis.")] = None,
+    normal: Annotated[Vec3Opt, typer.Option(help="Custom plane normal NX NY NZ.")] = None,
+    through: Annotated[Vec3Opt, typer.Option(help="Point X Y Z on the plane.")] = None,
+    selection: Annotated[str | None, typer.Option(help="Use the selection centroid.")] = None,
+    extent: Annotated[float | None, typer.Option(help="Square window size (world units).")] = None,
+    size: Annotated[int, typer.Option(help="Image size in pixels.")] = 1024,
+    rev: RevOpt = None,
+    output: OutOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Render a 2D cross-section profile through a point (default: mesh centre)."""
+    emit(
+        api.slice_(
+            _ws(ctx),
+            axis=axis.value if axis else None,
+            normal=normal,
+            through=through,
+            selection=selection,
+            extent=extent,
+            size=size,
+            rev=rev,
+            output=output,
+        ),
+        json_out,
+    )
+
+
+# --------------------------------------------------------------------------- selection / query
+
+
+def _parse_ids(text: str) -> list[int]:
+    try:
+        return [int(t) for t in text.replace(",", " ").split()]
+    except ValueError as exc:
+        raise UsageError(f"--ids expects comma-separated integers, got {text!r}") from exc
+
+
+@app.command()
+@handled
+def select(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="Selection name.")],
+    sphere: Annotated[
+        tuple[float, float, float, float] | None, typer.Option(help="X Y Z R")
+    ] = None,
+    box: Annotated[
+        tuple[float, float, float, float, float, float] | None,
+        typer.Option(help="XMIN YMIN ZMIN XMAX YMAX ZMAX"),
+    ] = None,
+    ids: Annotated[str | None, typer.Option(help="Comma-separated vertex IDs.")] = None,
+    all: Annotated[bool, typer.Option("--all", help="Every vertex.")] = False,
+    rerun: Annotated[
+        bool, typer.Option("--rerun", help="Replay the stored query on head.")
+    ] = False,
+    mode: Annotated[
+        SelMode, typer.Option(help="replace | add | subtract | intersect")
+    ] = SelMode.REPLACE,
+    expand_rings: Annotated[int, typer.Option(help="Grow by K edge rings.")] = 0,
+    json_out: JsonOpt = False,
+) -> None:
+    """Create or update a named vertex selection (alone, --expand-rings grows it in place)."""
+    emit(
+        api.select(
+            _ws(ctx),
+            name,
+            sphere=sphere,
+            box=box,
+            ids=_parse_ids(ids) if ids is not None else None,
+            all_vertices=all,
+            rerun=rerun,
+            mode=mode.value,
+            expand_rings=expand_rings,
+        ),
+        json_out,
+    )
+
+
+@app.command()
+@handled
+def selections(ctx: typer.Context, json_out: JsonOpt = False) -> None:
+    """List named selections (with staleness)."""
+    emit(api.selections(_ws(ctx)), json_out)
+
+
+def _query_text(d: dict[str, Any]) -> str:
+    cols = d["columns"]
+    lines = [
+        f"selection {d['selection']} @ rev {d['revision']}: {d['returned']} of {d['count']}"
+        + (" (truncated, raise --limit)" if d["truncated"] else ""),
+        "",
+        "| " + " | ".join(cols) + " |",
+        "|" + "---|" * len(cols),
+    ]
+    for row in d["rows"]:
+        cells = [",".join(map(str, c)) if isinstance(c, list) else _scalar(c) for c in row]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+@app.command()
+@handled
+def query(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="Selection name.")],
+    limit: Annotated[int, typer.Option(help="Max rows.")] = 300,
+    with_edges: Annotated[
+        bool, typer.Option("--with-edges", help="Add 1-ring neighbour IDs.")
+    ] = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Vertex table (id, x, y, z, nx, ny, nz) as Markdown, or JSON with --json."""
+    emit(api.query(_ws(ctx), name, limit, with_edges), json_out, _query_text)
+
+
+# --------------------------------------------------------------------------- edits
+
+
+def _edit(
+    kind: str, ctx: typer.Context, file: Path | None, stdin: bool, full_check: bool, json_out: bool
+) -> None:
+    emit(api.edit(_ws(ctx), kind, _read_patch(file, stdin), full_check), json_out)
+
+
+@app.command()
+@handled
+def move(
+    ctx: typer.Context,
+    file: FileOpt = None,
+    stdin: StdinOpt = False,
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Batch vertex moves: [{"id": 12, "dx": 0.1, "dy": 0, "dz": 0} | {"id": 12, "x", "y", "z"}]."""
+    _edit("move", ctx, file, stdin, full_check, json_out)
+
+
+@app.command("split-edge")
+@handled
+def split_edge(
+    ctx: typer.Context,
+    file: FileOpt = None,
+    stdin: StdinOpt = False,
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Batch edge splits: [{"v1": 12, "v2": 15, "t": 0.5} | {"v1", "v2", "pos": [x, y, z]}]."""
+    _edit("split-edge", ctx, file, stdin, full_check, json_out)
+
+
+@app.command("collapse-edge")
+@handled
+def collapse_edge(
+    ctx: typer.Context,
+    file: FileOpt = None,
+    stdin: StdinOpt = False,
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Batch edge collapses: [{"v1": 12, "v2": 15, "keep": "midpoint" | "v1" | "v2"} | {"pos"}]."""
+    _edit("collapse-edge", ctx, file, stdin, full_check, json_out)
+
+
+@app.command("flip-edge")
+@handled
+def flip_edge(
+    ctx: typer.Context,
+    file: FileOpt = None,
+    stdin: StdinOpt = False,
+    full_check: FullOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Batch edge flips: [{"v1": 12, "v2": 15}]."""
+    _edit("flip-edge", ctx, file, stdin, full_check, json_out)
