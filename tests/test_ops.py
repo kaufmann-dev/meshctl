@@ -90,6 +90,9 @@ def test_separate_splits_parts_fused_over_an_area(cli, stl) -> None:
     # the parts met at x = 4 (the plane of the fused disc); now 0.3 apart
     xs = sorted((i["bbox"][1][0], i["bbox"][0][0]) for i in shells["items"])
     assert abs((xs[1][1] - xs[0][0]) - 0.3) < 0.08
+    # the cut faces are reshaped: marching cubes and the boolean seams leave no needles
+    code, slivers = cli("find", "slivers", "--angle", "1", "--all")
+    assert slivers["count"] == 0, slivers["items"][:3]
 
 
 def test_separate_cuts_bridges_only(cli, stl, tmp_path) -> None:

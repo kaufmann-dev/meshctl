@@ -221,6 +221,30 @@ def decimate_faces(m: mm.Mesh, faces: IndexArray, max_error: float) -> None:
     mm.decimateMesh(m, s)
 
 
+def collapse_needles(m: mm.Mesh, faces: IndexArray, max_error: float) -> None:
+    """Collapse needle triangles and tiny edges inside ``faces`` of ``m`` in place, within
+    ``max_error`` of the surface; the region's border stays put."""
+    s = mm.DecimateSettings()
+    s.strategy = mm.DecimateStrategy.MinimizeError
+    s.maxError = float(max_error)
+    s.region = face_bits(faces, int(m.topology.faceSize()))
+    s.touchBdVerts = False
+    s.maxTriangleAspectRatio = 10.0
+    s.tinyEdgeLength = float(max_error) / 4
+    s.optimizeVertexPos = True
+    s.packMesh = True
+    mm.decimateMesh(m, s)
+
+
+def delaunay_flips(m: mm.Mesh, faces: IndexArray, max_error: float) -> int:
+    """Flip edges inside ``faces`` of ``m`` toward Delaunay, each flip moving the surface at
+    most ``max_error``; returns the number of flips."""
+    d = mm.DeloneSettings()
+    d.maxDeviationAfterFlip = float(max_error)
+    d.region = face_bits(faces, int(m.topology.faceSize()))
+    return int(mm.makeDeloneEdgeFlips(m, d, 1))
+
+
 def grow_faces(m: mm.Mesh, faces: IndexArray, rings: int) -> IntArray:
     """``faces`` of ``m`` plus ``rings`` rings of neighbouring faces."""
     n = int(m.topology.faceSize())

@@ -36,6 +36,7 @@ from .mesh import FloatArray, IndexArray, IntArray, Mesh, to_float32_grid
 
 MAX_VOXELS = 40_000_000  # per zone; coarser voxels beyond this
 MARKER_DEPTHS = (0.5, 1.5, 3.0)  # seed vertices pushed inward by these many voxels
+QUALITY_PASSES = 3  # needle-removing passes over the cut faces
 REPAIR_ROUNDS = 4  # local reworks of cut faces that fold after rounding
 BASIN_SHARE = 0.9  # share of a basin's markers one part needs to claim the whole basin
 GROW_ROUNDS = 2  # times a zone grows when its contact reaches the zone's walls
@@ -573,6 +574,11 @@ def finish(
 
     if max_error > 0:
         mr.decimate_faces(work, cut_faces()[2], max_error)
+        # marching cubes and the boolean seams leave needles: reshape the cut faces within
+        # the same error (the original surface, the seam included, stays put)
+        for _ in range(QUALITY_PASSES):
+            mr.collapse_needles(work, cut_faces()[2], max_error)
+            mr.delaunay_flips(work, cut_faces()[2], max_error)
     # Rounding to float32 can fold a sliver where a slab met the surface: rework only the cut
     # faces around each failure, more coarsely each round, until the cut surface is clean.
     repaired = 0
