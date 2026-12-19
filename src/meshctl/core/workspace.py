@@ -326,6 +326,10 @@ class Workspace:
 
     # ------------------------------------------------------------------ per-revision caches
 
+    def rev_file(self, rev: int, name: str) -> Path:
+        """Path of a cache file kept with revision ``rev``."""
+        return self._rev_dir(rev) / name
+
     def stats(self, rev: int) -> dict[str, Any]:
         """Cached results for ``rev`` (revisions are immutable, so entries never go stale)."""
         path = self._rev_dir(rev) / "stats.json"

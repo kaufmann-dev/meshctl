@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
+from . import analyze as an
 from . import diff as diff_mod
 from . import render as rnd
 from . import selection as sel_mod
@@ -954,4 +956,223 @@ def pick(ws: Workspace, meta_path: Path, coords: list[float]) -> dict[str, Any]:
                 "pixel_size": cam.pixel_size(),
             }
         )
+    return out
+
+
+# --------------------------------------------------------------------------- find / report
+
+FIND_DEFAULTS: dict[str, dict[str, float | None]] = {
+    "shells": {"min_volume": None},
+    "handles": {"max_length": 20.0},
+    "pockets": {"width": 1.0},
+    "thin": {"minimum": 0.8},
+    "slivers": {"angle": 10.0, "edge": None},
+    "creases": {"angle": 60.0},
+}
+
+
+def _r(obj: Any) -> Any:
+    """Round floats to 4 decimals (find/report output is for reading, not for coordinates)."""
+    if isinstance(obj, dict):
+        return {k: _r(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_r(v) for v in obj]
+    if isinstance(obj, (float, np.floating)):
+        return round(float(obj), 4)
+    return obj
+
+
+def _restriction(
+    ws: Workspace,
+    mesh: Mesh,
+    within: str | None,
+    sphere: tuple[float, float, float, float] | None,
+) -> np.ndarray | None:
+    mask = None
+    if within is not None:
+        mask = np.zeros(mesh.n_vertices, dtype=bool)
+        mask[sel_mod.resolve(ws, within, mesh=mesh).ids] = True
+    if sphere is not None:
+        if sphere[3] <= 0:
+            raise UsageError("sphere radius must be positive")
+        near = ((mesh.vertices - np.array(sphere[:3])) ** 2).sum(axis=1) <= sphere[3] ** 2
+        mask = near if mask is None else mask & near
+    return mask
+
+
+def _tunnels(ws: Workspace, rev: int, mesh: Mesh, max_length: float) -> IntArray:
+    """Tunnel band faces of ``rev`` (cached: detection takes seconds on large meshes)."""
+    path = ws.rev_file(rev, f"tunnels_{max_length:g}.npy")
+    if path.is_file():
+        return np.load(path).astype(np.int64)
+    from . import mr
+
+    faces = mr.tunnel_faces(mesh, max_length)
+    np.save(path, faces.astype(np.int32))
+    return faces
+
+
+def _thickness(mesh: Mesh) -> FloatArray:
+    from . import mr
+
+    return mr.ray_thickness(mesh)
+
+
+def _clearance(mesh: Mesh, width: float) -> FloatArray:
+    from . import mr
+
+    return mr.clearance(mesh, 0.5 * width)
+
+
+def find(
+    ws: Workspace,
+    kind: str,
+    *,
+    limit: int = 10,
+    all_items: bool = False,
+    within: str | None = None,
+    sphere: tuple[float, float, float, float] | None = None,
+    **options: float | None,
+) -> dict[str, Any]:
+    """Rank one kind of defect on the head and save each listed item as ``find.<kind>.<n>``."""
+    if kind not in an.KINDS:
+        raise UsageError(f"unknown kind {kind!r}; use one of {', '.join(an.KINDS)}")
+    given = {k for k, v in options.items() if v is not None}
+    foreign = given - set(FIND_DEFAULTS[kind])
+    if foreign:
+        flags = ", ".join("--" + k.replace("_", "-").replace("minimum", "min") for k in foreign)
+        raise UsageError(f"find {kind} does not take {flags}")
+    if limit < 1:
+        raise UsageError("--limit must be >= 1")
+    p = {**FIND_DEFAULTS[kind], **{k: options[k] for k in given}}
+    t0 = time.perf_counter()
+    rev = ws.head
+    mesh = ws.load(rev)
+    restrict = _restriction(ws, mesh, within, sphere)
+    if kind == "shells":
+        items = an.find_shells(mesh, restrict, p["min_volume"])
+    elif kind == "handles":
+        assert p["max_length"] is not None
+        items = an.find_handles(mesh, _tunnels(ws, rev, mesh, p["max_length"]), restrict)
+    elif kind == "pockets":
+        assert p["width"] is not None
+        items = an.find_pockets(mesh, _clearance(mesh, p["width"]), p["width"], restrict)
+    elif kind == "thin":
+        assert p["minimum"] is not None
+        items = an.find_thin(mesh, _thickness(mesh), p["minimum"], restrict)
+    elif kind == "slivers":
+        assert p["angle"] is not None
+        items = an.find_slivers(mesh, p["angle"], p["edge"], restrict)
+    else:
+        assert p["angle"] is not None
+        items = an.find_creases(mesh, p["angle"], restrict)
+    listed = items if all_items else items[:limit]
+    splitter = an.ShellSplitter(mesh) if kind == "handles" and listed else None
+    for old in ws.selections_dir.glob(f"find.{kind}.*.json"):
+        old.unlink()
+    rows = []
+    for n, f in enumerate(listed, 1):
+        an.detail(mesh, f, splitter)
+        pts = mesh.vertices[mesh.faces[f.faces]].reshape(-1, 3)
+        row: dict[str, Any] = {"n": n}
+        name = f"find.{kind}.{n}"
+        if f.vertices is not None:
+            sel_mod.save(ws, name, mesh, f.vertices, [sel_mod.SelectOp(kind="found")])
+            row["selection"] = name
+            row["vertices"] = len(f.vertices)
+        row.update(
+            centroid=pts.mean(axis=0).tolist(),
+            bbox=[pts.min(axis=0).tolist(), pts.max(axis=0).tolist()],
+            faces=len(f.faces),
+            **f.metrics,
+        )
+        if f.next:
+            row["next"] = "meshctl " + f.next.replace("{sel}", name)
+        rows.append(_r(row))
+    return {
+        "kind": kind,
+        "revision": rev,
+        "params": {k: v for k, v in p.items() if v is not None},
+        "count": len(items),
+        "returned": len(rows),
+        "items": rows,
+        "seconds": round(time.perf_counter() - t0, 2),
+    }
+
+
+def _report_core(ws: Workspace, rev: int, mesh: Mesh) -> dict[str, Any]:
+    shells = an.find_shells(mesh, None, None)
+    handles = an.find_handles(mesh, _tunnels(ws, rev, mesh, 20.0), None)
+    pockets = an.find_pockets(mesh, _clearance(mesh, 1.0), 1.0, None)
+    thick = _thickness(mesh)
+    va = an.vertex_areas(mesh)
+    creases = an.find_creases(mesh, 60.0, None)
+    return {
+        "shells": {"count": len(shells), "debris": sum(f.metrics["debris"] for f in shells)},
+        "handles": {"count": len(handles), "max_length": 20.0},
+        "pockets": {
+            "count": len(pockets),
+            "area": sum(f.metrics["area"] for f in pockets),
+            "width": 1.0,
+        },
+        "thin": {"pct_area": float(va[thick < 0.8].sum() / va.sum() * 100), "minimum": 0.8},
+        "creases": {
+            "count": len(creases),
+            "length": sum(f.metrics["length"] for f in creases),
+            "angle": 60.0,
+        },
+        "quality": an.quality(mesh),
+    }
+
+
+def _deviation(ws: Workspace, rev: int, mesh: Mesh, reference: int) -> dict[str, Any]:
+    key = f"deviation_{reference}"
+    cached = ws.stats(rev).get(key)
+    if cached is not None:
+        return cached
+    from . import mr
+
+    ref = ws.load(reference)
+
+    def summary(d: FloatArray) -> dict[str, float]:
+        a = np.abs(d)
+        return {
+            "max": float(a.max()),
+            "mean": float(a.mean()),
+            "p95": float(np.percentile(a, 95)),
+            "max_out": float(max(d.max(), 0.0)),
+            "max_in": float(max(-d.min(), 0.0)),
+        }
+
+    out = {
+        "reference": reference,
+        "head_to_reference": summary(mr.signed_distances(ref, mesh.vertices)),
+        "reference_to_head": summary(mr.signed_distances(mesh, ref.vertices)),
+    }
+    ws.update_stats(rev, **{key: out})
+    return out
+
+
+def report(ws: Workspace, reference: int | None = None) -> dict[str, Any]:
+    """One-call overview of the head: validity, size, defects, triangle quality, deviation."""
+    t0 = time.perf_counter()
+    rev = ws.head
+    stats = ws.stats(rev)
+    mesh = ws.load(rev)
+    core = stats.get("report")
+    if core is None:
+        core = _r(_report_core(ws, rev, mesh))
+        ws.update_stats(rev, report=core)
+    known = stats.get("validation") or {}
+    out: dict[str, Any] = {
+        "revision": rev,
+        "validation": {"valid": known.get("valid"), "scope": known.get("scope", "unknown")},
+        "info": _r({k: v for k, v in info(ws, rev).items() if k not in ("revision", "head")}),
+        **core,
+    }
+    if known.get("valid") is None:
+        out["validation"]["hint"] = "run `meshctl validate` once to record full validity"
+    if reference is not None:
+        out["deviation"] = _r(_deviation(ws, rev, mesh, ws.resolve(reference)))
+    out["seconds"] = round(time.perf_counter() - t0, 2)
     return out

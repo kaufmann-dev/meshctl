@@ -71,7 +71,7 @@ class Mesh:
         """Deep copy."""
         return Mesh(self.vertices.copy(), self.faces.copy())
 
-    def submesh(self, face_ids: IntArray) -> tuple[Mesh, IntArray]:
+    def submesh(self, face_ids: IndexArray) -> tuple[Mesh, IntArray]:
         """Compact mesh of ``face_ids`` plus the original ID of each of its vertices."""
         f = self.faces[face_ids]
         used, inverse = np.unique(f, return_inverse=True)
@@ -79,21 +79,21 @@ class Mesh:
             np.int64
         )
 
-    def triangles(self, face_ids: IntArray | None = None) -> FloatArray:
+    def triangles(self, face_ids: IndexArray | None = None) -> FloatArray:
         """Corner coordinates ``(k, 3, 3)`` of all or selected faces."""
         f = self.faces if face_ids is None else self.faces[face_ids]
         return self.vertices[f]
 
-    def face_cross(self, face_ids: IntArray | None = None) -> FloatArray:
+    def face_cross(self, face_ids: IndexArray | None = None) -> FloatArray:
         """Un-normalized face normals (length = 2 * area)."""
         t = self.triangles(face_ids)
         return cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
 
-    def face_normals(self, face_ids: IntArray | None = None) -> FloatArray:
+    def face_normals(self, face_ids: IndexArray | None = None) -> FloatArray:
         """Unit face normals (zero for degenerate faces)."""
         return unit(self.face_cross(face_ids))
 
-    def face_areas(self, face_ids: IntArray | None = None) -> FloatArray:
+    def face_areas(self, face_ids: IndexArray | None = None) -> FloatArray:
         """Face areas."""
         c = self.face_cross(face_ids)
         return 0.5 * np.sqrt(dot(c, c))
@@ -137,13 +137,13 @@ class Mesh:
         np.cumsum(counts, out=ptr[1:])
         return ptr, order // 3
 
-    def faces_touching(self, vertex_ids: IntArray) -> IntArray:
+    def faces_touching(self, vertex_ids: IndexArray) -> IntArray:
         """IDs of faces incident to any of ``vertex_ids``."""
         mask = np.zeros(self.n_vertices, dtype=bool)
         mask[np.asarray(vertex_ids, dtype=np.int64)] = True
         return np.flatnonzero(mask[self.faces].any(axis=1))
 
-    def vertex_normals(self, vertex_ids: IntArray | None = None) -> FloatArray:
+    def vertex_normals(self, vertex_ids: IndexArray | None = None) -> FloatArray:
         """Area-weighted unit vertex normals for all or selected vertices."""
         if vertex_ids is None:
             fids = None
@@ -159,7 +159,7 @@ class Mesh:
         n = unit(acc)
         return n if vertex_ids is None else n[np.asarray(vertex_ids, dtype=np.int64)]
 
-    def ring_expand(self, vertex_ids: IntArray, rings: int) -> IntArray:
+    def ring_expand(self, vertex_ids: IndexArray, rings: int) -> IntArray:
         """Grow a vertex set by ``rings`` edge rings; returns sorted unique IDs."""
         mask = np.zeros(self.n_vertices, dtype=bool)
         mask[np.asarray(vertex_ids, dtype=np.int64)] = True
@@ -168,7 +168,7 @@ class Mesh:
             mask[self.faces[touched].ravel()] = True
         return np.flatnonzero(mask)
 
-    def neighbors(self, vertex_ids: IntArray) -> dict[int, list[int]]:
+    def neighbors(self, vertex_ids: IndexArray) -> dict[int, list[int]]:
         """One-ring vertex neighbours (sorted) of each requested vertex."""
         ids = np.asarray(vertex_ids, dtype=np.int64)
         fids = self.faces_touching(ids)

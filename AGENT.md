@@ -7,15 +7,19 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
 ## The loop
 
 1. `meshctl init in.stl --json`: rejects invalid input with failing element IDs.
-2. `meshctl info --json`: note `dimensions`, `edge_length.mean` (sets sensible move sizes and
-   selection radii) and `units`.
-3. `meshctl render --json`: open `image` (6 orthographic views on one scale). Add `--ticks` to
+2. `meshctl report --json`: validity, size, shells, handle/pocket/crease counts, thin area and
+   triangle quality in one call (cached per revision; `--reference REV` adds surface deviation).
+   Note `info.dimensions`, `info.edge_length.mean` (sets move sizes and selection radii) and units.
+3. Locate defects without images: `meshctl find KIND --json` (below) ranks them and saves each
+   listed item as selection `find.KIND.N` with a `next` command to run. Narrow with
+   `--sphere X Y Z R` or `--within SELECTION`; render only to confirm.
+4. `meshctl render --json`: open `image` (6 orthographic views on one scale). Add `--ticks` to
    read pixel coordinates more precisely.
-4. `meshctl pick <meta> U V [U V ...] --json`: pixels in the full sheet (tiles are resolved
+5. `meshctl pick <meta> U V [U V ...] --json`: pixels in the full sheet (tiles are resolved
    automatically) → `point`, `face`, nearest `vertex`, `normal`.
-5. `meshctl select NAME --sphere X Y Z R --json`: around a picked point. Refine with
+6. `meshctl select NAME --sphere X Y Z R --json`: around a picked point. Refine with
    `--mode add|subtract|intersect`, `--box`, `--ids`, `--expand-rings K`.
-6. Inspect:
+7. Inspect:
    - `meshctl render --view orbit --selection NAME`: 3x3 views tilted around the region.
    - `meshctl render-ids NAME`: wireframe with each visible vertex ID labelled (≤ 200).
    - Hidden regions (teeth inside a closed jaw, cavities): add `--clip R` to `render` or
@@ -23,12 +27,31 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
    - `meshctl query NAME --with-edges --json`: exact coordinates, normals and 1-ring
      neighbour IDs (every `v1`-`v2` pair there is an edge you can split, collapse or flip).
    - `meshctl slice --axis x --selection NAME --extent 20`: exact 2D profile (pickable).
-7. Edit with `move`, `split-edge`, `collapse-edge`, `flip-edge`, `cap-band` or `delete-shell`
+8. Edit with `move`, `split-edge`, `collapse-edge`, `flip-edge`, `cap-band` or `delete-shell`
    (below); move the whole mesh with `transform`.
-8. Check: `meshctl render --mode diff --view orbit --selection NAME` (red = moved outward,
+9. Check: `meshctl render --mode diff --view orbit --selection NAME` (red = moved outward,
    blue = inward vs the parent revision; `--against REV` to compare with another) and
    `meshctl diff A B --json`.
-9. `meshctl undo` if it looks wrong; `meshctl export out.stl --json` when done.
+10. `meshctl undo` if it looks wrong; `meshctl export out.stl --json` when done.
+
+## Finding defects
+
+`meshctl find KIND` lists 10 items, ranked (`--limit N`, `--all`); rerunning a kind replaces its
+`find.KIND.*` selections. These selections follow later edits like any other but cannot be
+`--rerun`: run the find again.
+
+| Kind      | Finds                                                             | Item fields                                                            | Options (default)        |
+| --------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------ |
+| `shells`  | Every connected shell; debris (< 1 % of the largest volume) first | `vertex`, `volume`, `area`, `debris`                                   | `--min-volume`           |
+| `handles` | One band of faces per tunnel (genus), narrowest first             | `girth`, `loop_lengths`, `separates` (removing it splits the shell)    | `--max-length` (20)      |
+| `pockets` | Walls and floor of slits narrower than the width, largest first   | `area`, `min_width`, `depth`, `rim_length`, `disc` (one rim, no holes) | `--width` (1)            |
+| `thin`    | Walls thinner than the minimum, largest area first                | `area`, `min_thickness`                                                | `--min` (0.8)            |
+| `slivers` | Faces with a tiny angle (or a short edge), grouped                | `sliver_faces`, `min_angle`, `min_edge`                                | `--angle` (10), `--edge` |
+| `creases` | Chains of edges whose faces meet sharply, longest first           | `edges`, `length`, `max_angle`                                         | `--angle` (60)           |
+
+Every item also has `centroid`, `bbox`, `faces` and, except shells, `selection` and `vertices`.
+A pocket that is not a `disc` usually hides a tunnel: its `next` is
+`find handles --within find.pockets.N`.
 
 ## Conventions
 

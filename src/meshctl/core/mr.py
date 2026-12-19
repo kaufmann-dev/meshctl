@@ -85,6 +85,37 @@ def bools(bits: Any) -> NDArray[np.bool_]:
     return np.asarray(mn.getNumpyBitSet(bits), dtype=bool)
 
 
+def mask(bits: Any, n: int) -> NDArray[np.bool_]:
+    """Bits of a MeshLib bitset as a bool array of exactly ``n`` entries (bitsets may be short)."""
+    b = bools(bits)[:n]
+    out = np.zeros(n, dtype=bool)
+    out[: len(b)] = b
+    return out
+
+
+def ray_thickness(mesh: Mesh) -> FloatArray:
+    """Per-vertex distance along the inward normal to the opposite wall (``inf`` if none)."""
+    d = scalars(mm.computeRayThicknessAtVertices(to_mr(mesh)), mesh.n_vertices)
+    d[d >= 3.0e38] = np.inf
+    return d
+
+
+def clearance(mesh: Mesh, radius: float) -> FloatArray:
+    """Per vertex: distance from the centre of a ball of ``radius`` resting on the outside of
+    the surface there to the nearest surface. ``radius`` when nothing else is near; less in
+    slits, crevices and tight concave corners."""
+    centres = mesh.vertices + radius * mesh.vertex_normals()
+    return np.abs(signed_distances(mesh, centres))
+
+
+def tunnel_faces(mesh: Mesh, max_length: float) -> IntArray:
+    """Faces of one band per independent handle shorter than ``max_length`` (MeshLib)."""
+    s = mm.DetectTunnelSettings()
+    s.maxTunnelLength = float(max_length)
+    s.filterEquivalentCoLoops = True
+    return np.flatnonzero(mask(mm.detectTunnelFaces(mm.MeshPart(to_mr(mesh)), s), mesh.n_faces))
+
+
 def ids(bits: Any) -> IntArray:
     """Sorted IDs of the set bits of any MeshLib bitset."""
     return np.flatnonzero(bools(bits)).astype(np.int64)

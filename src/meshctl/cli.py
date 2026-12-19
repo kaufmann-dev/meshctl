@@ -660,3 +660,90 @@ def transform(
         ),
         json_out,
     )
+
+
+class FindKind(StrEnum):
+    SHELLS = "shells"
+    HANDLES = "handles"
+    POCKETS = "pockets"
+    THIN = "thin"
+    SLIVERS = "slivers"
+    CREASES = "creases"
+
+
+_FIND_SKIP = {"n", "selection", "centroid", "bbox", "next", "topology", "loop_lengths"}
+
+
+def _find_text(d: dict[str, Any]) -> str:
+    head = f"{d['count']} {d['kind']} at revision {d['revision']} ({d['seconds']} s)"
+    lines = [head + (f", showing {d['returned']}" if d["returned"] < d["count"] else "")]
+    for it in d["items"]:
+        c = ", ".join(f"{x:.1f}" for x in it["centroid"])
+        rest = " ".join(f"{k}={_scalar(v)}" for k, v in it.items() if k not in _FIND_SKIP)
+        lines.append(f"#{it['n']} {it.get('selection', '')} at ({c}) {rest}".replace("  ", " "))
+        if "next" in it:
+            lines.append(f"   -> {it['next']}")
+    return "\n".join(lines)
+
+
+@app.command()
+@handled
+def find(
+    ctx: typer.Context,
+    kind: Annotated[FindKind, typer.Argument(help="What to look for.")],
+    limit: Annotated[int, typer.Option(help="Items listed (ranked).")] = 10,
+    all_items: Annotated[bool, typer.Option("--all", help="List every item.")] = False,
+    within: Annotated[str | None, typer.Option(help="Only inside this selection.")] = None,
+    sphere: Annotated[
+        tuple[float, float, float, float] | None,
+        typer.Option(help="Only inside the sphere X Y Z R."),
+    ] = None,
+    max_length: Annotated[
+        float | None, typer.Option(help="handles: longest tunnel loop (default 20).")
+    ] = None,
+    width: Annotated[float | None, typer.Option(help="pockets: widest gap (default 1).")] = None,
+    minimum: Annotated[
+        float | None, typer.Option("--min", help="thin: thinnest wall kept (default 0.8).")
+    ] = None,
+    angle: Annotated[
+        float | None,
+        typer.Option(help="slivers: smallest face angle (default 10); creases: dihedral (60)."),
+    ] = None,
+    edge: Annotated[float | None, typer.Option(help="slivers: shortest edge.")] = None,
+    min_volume: Annotated[
+        float | None, typer.Option(help="shells: debris below this volume.")
+    ] = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Find and rank defects; each listed item becomes selection find.KIND.N with a `next`
+    command. Kinds: shells (debris), handles (tunnels), pockets (narrow slits), thin (walls),
+    slivers (bad triangles), creases (sharp edges)."""
+    data = api.find(
+        _ws(ctx),
+        kind.value,
+        limit=limit,
+        all_items=all_items,
+        within=within,
+        sphere=sphere,
+        max_length=max_length,
+        width=width,
+        minimum=minimum,
+        angle=angle,
+        edge=edge,
+        min_volume=min_volume,
+    )
+    emit(data, json_out, _find_text)
+
+
+@app.command()
+@handled
+def report(
+    ctx: typer.Context,
+    reference: Annotated[
+        int | None, typer.Option(help="Also measure surface deviation against this revision.")
+    ] = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Overview of the head in one call: validity, size, shells, handles, pockets, thin area,
+    creases, triangle quality and (with --reference) deviation. Cached per revision."""
+    emit(api.report(_ws(ctx), reference), json_out)

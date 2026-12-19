@@ -10,7 +10,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from .errors import NotFoundError, StaleSelectionError, UsageError
-from .mesh import IntArray, Mesh
+from .mesh import IndexArray, IntArray, Mesh
 from .workspace import Workspace, now_iso
 
 Mode = Literal["replace", "add", "subtract", "intersect"]
@@ -21,7 +21,7 @@ class SelectOp(BaseModel):
     """One recorded selection step (replayable with ``--rerun``)."""
 
     mode: Mode = "replace"
-    kind: Literal["sphere", "box", "ids", "all", "expand"]
+    kind: Literal["sphere", "box", "ids", "all", "expand", "found"]
     params: list[float] = Field(default_factory=list)
     expand_rings: int = 0
 
@@ -52,6 +52,8 @@ def _path(ws: Workspace, name: str):
 def evaluate_op(mesh: Mesh, op: SelectOp, current: IntArray) -> IntArray:
     """Apply one selection step to ``current`` and return the new sorted ID set."""
     v = mesh.vertices
+    if op.kind == "found":
+        raise UsageError("this selection was made by `meshctl find`: run that find again instead")
     if op.kind == "sphere":
         x, y, z, r = op.params
         d2 = ((v - np.array([x, y, z])) ** 2).sum(axis=1)
@@ -83,7 +85,7 @@ def evaluate_op(mesh: Mesh, op: SelectOp, current: IntArray) -> IntArray:
     return np.intersect1d(current, region)
 
 
-def save(ws: Workspace, name: str, mesh: Mesh, ids: IntArray, ops: list[SelectOp]) -> Selection:
+def save(ws: Workspace, name: str, mesh: Mesh, ids: IndexArray, ops: list[SelectOp]) -> Selection:
     """Write a selection snapshot for the head revision."""
     ids = np.asarray(ids, dtype=np.int64)
     bbox = None

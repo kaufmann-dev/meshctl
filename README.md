@@ -66,6 +66,8 @@ Add `--json` to any command for compact JSON on stdout (`{"ok": true, ...}` or
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `init <in.stl>`                                         | Weld, validate (reject invalid input) and create revision 0                                      |
 | `info`, `validate`                                      | Mesh summary; full validity gate with failing element IDs                                        |
+| `report`                                                | One-call overview: validity, shells, handles, pockets, thin area, creases, triangle quality      |
+| `find shells\|handles\|pockets\|thin\|slivers\|creases` | Ranked defects, each saved as selection `find.KIND.N` with the command to run next               |
 | `log`, `undo`, `redo`, `checkout <rev>`, `diff <a> <b>` | History and revision comparison                                                                  |
 | `render`                                                | `--mode clay\|wire\|flat\|selection\|diff`, `--view overview\|orbit\|view`, `--clip R` (cutaway) |
 | `pick <meta.json> U V [U V ...]`                        | Pixels of a render or slice back to 3D point, face, vertex and normal                            |
