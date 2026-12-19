@@ -143,7 +143,8 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
   of material across air that was cut away, not a tunnel filled (`undo` if that material is
   real). After `separate`, scope this to the cut: `--within separate.cut`.
 - **Needle triangles**: `find slivers --angle 1` → `tidy -s find.slivers.1 --max-error 0.01`,
-  find again (IDs change); on `no_change` (a cap on a sharp crease) go on with the next item.
+  find again (IDs change); on `no_change` (a cap on a sharp crease) go on with the next item,
+  then sweep the rest once more with a looser `--max-error` (still below the scan's resolution).
   `remesh` rebuilds at a fixed edge length and leaves new needles along its border.
 - **Burrs after a cut** (knife edges where a slot met the surface at a grazing angle):
   `find thin --min 0.1 --within separate.cut` → `select find.thin.1 --expand-rings 2` →
