@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import trimesh
 from conftest import icosphere, slit_sphere, torus
 
@@ -77,6 +78,39 @@ def test_select_shell_takes_the_shell_nearest_a_point(cli, stl) -> None:
     assert code == 0 and out["count"] == 162 and out["bbox"][0][0] > 6.9
     code, out = cli("select", "right", "--mode", "add", "--shell", "0", "0", "0")
     assert out["count"] == 324
+
+
+def test_select_facing_keeps_vertices_whose_normal_points_that_way(cli, stl) -> None:
+    sphere = icosphere(5.0, 3)
+    cli("init", stl(sphere))
+    code, out = cli("select", "top", "--all", "--facing", "0", "0", "1", "30")
+    assert code == 0, out
+    v = np.asarray(sphere.vertices)
+    within = [int((v[:, 2] / 5.0 >= np.cos(np.radians(a))).sum()) for a in (27, 33)]
+    assert within[0] <= out["count"] <= within[1]
+    assert out["bbox"][0][2] > 4.0
+    code, out = cli(
+        "select",
+        "top",
+        "--mode",
+        "add",
+        "--box",
+        "-9",
+        "-9",
+        "-9",
+        "9",
+        "9",
+        "0",
+        "--facing",
+        "0",
+        "0",
+        "-1",
+        "30",
+    )
+    assert out["bbox"][0][2] < -4.0 and out["bbox"][1][2] > 4.0  # top cap plus bottom cap
+    assert cli("select", "top", "--rerun")[1]["count"] == out["count"]
+    code, out = cli("select", "x", "--facing", "0", "0", "0", "30", "--all")
+    assert code == 2
 
 
 def test_find_replaces_old_items_and_cannot_rerun(cli, stl) -> None:

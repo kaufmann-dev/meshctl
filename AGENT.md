@@ -19,7 +19,8 @@ invalid result is rejected and nothing is written. Always pass `--json` and read
    automatically) → `point`, `face`, nearest `vertex`, `normal`.
 6. `meshctl select NAME --sphere X Y Z R --json`: around a picked point. Refine with
    `--mode add|subtract|intersect`, `--box`, `--shell X Y Z` (whole shell), `--ids`,
-   `--expand-rings K`.
+   `--expand-rings K`. `--facing X Y Z DEG` keeps only the step's vertices whose normal is
+   within DEG of the direction (the floor of a slit without its roof).
 7. Inspect:
    - `meshctl render --view orbit --selection NAME`: 3x3 views tilted around the region.
    - `meshctl render-ids NAME`: wireframe with each visible vertex ID labelled (≤ 200).
@@ -140,12 +141,17 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
   contact, because the shortest surface cut between them decides where the contacts are; small
   seeds are just cut around. Build them from boxes: `select jaw --box <below the teeth>`, then
   `--mode add --box` over each condyle head up to just under the joint space (find it with
-  `slice`); `select skull --box <the vault>`. `separate --seed-a jaw --seed-b skull` voxelizes a
+  `slice`; in the slice, filled is solid). Where the joint is fused there is little surface
+  around the head: also add the floor of what is left of the joint space, `--mode add --box
+  <around the slit> --facing 0 0 1 60`, or the cut runs through the neck. `select skull --box
+  <the vault>`. `separate --seed-a jaw --seed-b skull` voxelizes a
   `--margin` (4) box around each contact, splits the bone at its narrowest bridges and cuts
   them with `--gap` (0.2) clearance (`--voxel`, default gap / 3); surfaces that are only close
-  are not touched. `zones` lists each box. `still_connected`: a seed misses a part or a
-  contact lies outside every zone (grow the seeds, raise `--margin`). Check the cut with
-  `slice` through each contact.
+  are not touched. A box whose contact runs out of it grows (`zones_grown`); bone cut loose
+  from both parts is given back to the part it is joined to (`chips_rejoined`). `zones` lists
+  each box. `still_connected`: a seed misses a part or a contact lies outside every zone (grow
+  the seeds, raise `--margin`). It is slow (about 10 min on a 1.7M-face skull): run it once,
+  then check the cut with `slice` through each contact.
 - **Debris**: `find shells` → the `next` command (`delete-shell`). `gap` is the distance to
   the nearest other shell: a fragment floating a few mm away is debris, a part touching
   another (gap ≈ 0) is not. `select NAME --shell X Y Z` selects a whole shell.

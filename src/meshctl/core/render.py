@@ -570,3 +570,21 @@ def chain_loops(keys: np.ndarray) -> list[list[tuple[int, int]]]:
             corners.append((j, far))
         loops.append(corners)
     return loops
+
+
+def even_odd_mask(x: FloatArray, y: FloatArray, width: int, height: int) -> np.ndarray:
+    """Pixels inside a closed cross-section, given its segments in pixel coordinates
+    (``x``, ``y`` of shape ``(k, 2)``): a pixel centre is inside when a ray to its left crosses
+    the segments an odd number of times. Exact for any section of a closed mesh, however far
+    its loops run outside the image."""
+    x0, x1, y0, y1 = x[:, 0], x[:, 1], y[:, 0], y[:, 1]
+    lo = np.clip(np.ceil(np.minimum(y0, y1) - 0.5), 0, height).astype(np.int64)
+    hi = np.clip(np.ceil(np.maximum(y0, y1) - 0.5), 0, height).astype(np.int64)
+    span = hi - lo  # pixel rows r with centre r + 0.5 in [min y, max y)
+    seg = np.repeat(np.arange(len(x0)), span)
+    row = lo[seg] + (np.arange(len(seg)) - np.repeat(np.cumsum(span) - span, span))
+    t = (row + 0.5 - y0[seg]) / (y1[seg] - y0[seg])
+    col = np.clip(np.ceil(x0[seg] + t * (x1[seg] - x0[seg]) - 0.5), 0, width).astype(np.int64)
+    toggles = np.zeros((height, width + 1), dtype=np.int64)
+    np.add.at(toggles, (row, col), 1)
+    return (np.cumsum(toggles, axis=1)[:, :width] % 2).astype(bool)

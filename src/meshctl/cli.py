@@ -539,6 +539,10 @@ def select(
         SelMode, typer.Option(help="replace | add | subtract | intersect")
     ] = SelMode.REPLACE,
     expand_rings: Annotated[int, typer.Option(help="Grow by K edge rings.")] = 0,
+    facing: Annotated[
+        tuple[float, float, float, float] | None,
+        typer.Option(help="X Y Z DEG: keep only vertices whose normal is within DEG of X Y Z."),
+    ] = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Create or update a named vertex selection (alone, --expand-rings grows it in place)."""
@@ -554,6 +558,7 @@ def select(
             rerun=rerun,
             mode=mode.value,
             expand_rings=expand_rings,
+            facing=facing,
         ),
         json_out,
     )

@@ -14,23 +14,32 @@ makes the patches cross. This works in the volume instead:
    touching bridges), running out a little into air past each bridge's rim, is subtracted from
    the mesh: every bridge is cut through with ``gap`` clearance, and surfaces that are merely
    close stay untouched.
-4. The cut surfaces (marching-cubes fine) are decimated within ``voxel / 6``.
+4. A contact that runs out of its zone grows the zone; a piece cut loose from both parts (bone
+   labelled with the part it is not joined to) is given to the other part and re-cut.
+5. The cut surfaces (marching-cubes fine) are decimated, and any face that folds when rounded
+   to float32 is reworked locally.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from scipy import ndimage as ndi
 from scipy.spatial import KDTree
 
 from . import analyze as an
+from . import validate
 from .mesh import FloatArray, IndexArray, IntArray, Mesh, to_float32_grid
 
 MAX_VOXELS = 40_000_000  # per zone; coarser voxels beyond this
 MARKER_DEPTHS = (0.5, 1.5, 3.0)  # seed vertices pushed inward by these many voxels
+REPAIR_ROUNDS = 4  # local reworks of cut faces that fold after rounding
+COMPACTNESS = 1  # watershed: weight of the distance to the marker against depth (voxels)
+BASIN_SHARE = 0.9  # share of a basin's markers one part needs to claim the whole basin
+GROW_ROUNDS = 2  # times a zone grows when its contact reaches the zone's walls
+CHIP_ROUNDS = 2  # times loose chips are given to the other part and their zones re-cut
 
 
 @dataclass
@@ -116,6 +125,37 @@ def _edt(region: np.ndarray) -> np.ndarray:
     return np.asarray(ndi.distance_transform_edt(region), dtype=np.float32)
 
 
+def _join_strays(part: np.ndarray) -> None:
+    """Give every piece of a part that does not reach the zone's walls to the other part, in
+    place. Each part goes on beyond the zone, so a piece enclosed in the zone is an island of
+    stray labels; cutting around it would carve a pit or a loose chip out of the bone. A part
+    with no piece at the walls lies wholly in the zone and keeps its largest piece."""
+    wall = np.zeros(part.shape, dtype=bool)
+    wall[[0, -1], :, :] = wall[:, [0, -1], :] = wall[:, :, [0, -1]] = True
+    for label in (1, 2):
+        pieces, n = cast(tuple[np.ndarray, int], ndi.label(part == label))
+        if n == 0:
+            continue
+        keep = np.zeros(n + 1, dtype=bool)
+        keep[np.unique(pieces[wall & (pieces > 0)])] = True
+        if not keep.any():
+            keep[int(np.argmax(np.bincount(pieces.ravel())[1:])) + 1] = True
+        keep[0] = True
+        part[~keep[pieces]] = 3 - label
+
+
+def _drop_thin(part: np.ndarray, radius: float) -> None:
+    """Give the parts of each label that are thinner than ``2 * radius`` voxels between voxels
+    of the other label to that label, in place (an opening of label-or-air). Inside such a
+    sliver the slab condition holds throughout, so the cut would widen over it, or sever
+    the neck it hangs on and leave a loose chip. Thin bone against air is kept."""
+    for label in (1, 2):
+        own = part != 3 - label  # the label and air
+        core = _edt(own) > radius
+        opened = _edt(~core) <= radius
+        part[(part == label) & ~opened] = 3 - label
+
+
 def _interface(part: np.ndarray) -> np.ndarray:
     """Voxels of either part with a 6-neighbour of the other part."""
     out = np.zeros(part.shape, dtype=bool)
@@ -144,9 +184,11 @@ def _basin_markers(depth: np.ndarray, markers: np.ndarray) -> np.ndarray:
 
     Every solid voxel climbs to its deepest 26-neighbour until no neighbour is deeper; voxels
     that reach the same top form a basin, and a basin takes the label most of its markers
-    carry. Seeds near the surface thereby claim the thick interior behind them, so the
-    watershed boundaries end up at saddles (the narrowest bridges) instead of wherever the
-    flooding fronts happened to meet."""
+    carry, if nearly all do (:data:`BASIN_SHARE`). Seeds near the surface thereby claim the
+    thick interior behind them, so the watershed boundaries end up at saddles (the narrowest
+    bridges) instead of wherever the flooding fronts happened to meet. A basin with markers of
+    both parts (two parts fused into one thick mass) stays unclaimed: the flooding from both
+    marker sets divides it."""
     shape = depth.shape
     d = np.where(depth > 0, depth, -1.0).astype(np.float32)
     best = d.copy()
@@ -180,7 +222,9 @@ def _basin_markers(depth: np.ndarray, markers: np.ndarray) -> np.ndarray:
     tops, inverse = np.unique(root[flat > 0], return_inverse=True)
     votes = np.zeros((len(tops), 3), dtype=np.int64)
     np.add.at(votes, (inverse, flat[flat > 0]), 1)
-    label = np.where(votes[:, 1] > votes[:, 2], 1, np.where(votes[:, 2] > votes[:, 1], 2, 0))
+    # a basin holding markers of both parts is where they are fused: leave it to the watershed
+    share = votes[:, 1:].max(axis=1) / np.maximum(votes[:, 1:].sum(axis=1), 1)
+    label = np.where(share >= BASIN_SHARE, np.argmax(votes[:, 1:], axis=1) + 1, 0)
     solid = np.flatnonzero(d.ravel() > 0)
     pos = np.clip(np.searchsorted(tops, root[solid]), 0, max(len(tops) - 1, 0))
     hit = (tops[pos] == root[solid]) if len(tops) else np.zeros(len(solid), dtype=bool)
@@ -191,7 +235,87 @@ def _basin_markers(depth: np.ndarray, markers: np.ndarray) -> np.ndarray:
     return out.reshape(shape)
 
 
-def zone_slab(
+@dataclass
+class ZoneCut:
+    """One zone's voxel grid with the bone labelled by part (0 air, 1 = A, 2 = B)."""
+
+    zone: Zone
+    voxel: float
+    solid: np.ndarray
+    part: np.ndarray
+    info: dict[str, Any]
+
+    def open_walls(self) -> list[tuple[int, int]]:
+        """Zone walls (axis, -1 low / +1 high) the A/B interface reaches: the contact goes on
+        beyond the zone, so a slab clipped there would not cut it through."""
+        joined = _interface(self.part)
+        out = []
+        for axis in range(3):
+            n = joined.shape[axis]
+            for side, sl in ((-1, slice(0, 3)), (1, slice(n - 3, n))):
+                index: list[slice] = [slice(None)] * 3
+                index[axis] = sl
+                if joined[tuple(index)].any():
+                    out.append((axis, side))
+        return out
+
+    def flip(self, inside: Any) -> int:
+        """Give the bone inside a closed mesh (a chip) to the part it was not labelled with;
+        returns the voxels changed."""
+        from . import mr
+
+        lo_i = np.maximum(np.floor((inside.lo - self.zone.lo) / self.voxel).astype(int) - 1, 0)
+        hi_i = np.minimum(
+            np.ceil((inside.hi - self.zone.lo) / self.voxel).astype(int) + 2, self.part.shape
+        )
+        if np.any(hi_i <= lo_i):
+            return 0
+        shape = (int(hi_i[0] - lo_i[0]), int(hi_i[1] - lo_i[1]), int(hi_i[2] - lo_i[2]))
+        sub = (
+            mr.signed_distance_grid(
+                inside.mesh, self.zone.lo + lo_i * self.voxel, shape, self.voxel
+            )
+            < 0
+        )
+        box = tuple(slice(int(lo_i[k]), int(hi_i[k])) for k in range(3))
+        part = self.part[box]
+        held = part[sub & (part > 0)]
+        if not len(held):
+            return 0
+        label = int(np.bincount(held, minlength=3)[1:].argmax()) + 1
+        change = sub & (part == label)
+        part[change] = 3 - label
+        return int(change.sum())
+
+    def slab(self, gap: float) -> Any | None:
+        """The closed slab cutting every A/B bridge of the zone with ``gap`` clearance."""
+        from . import mr
+
+        part, voxel = self.part, self.voxel
+        # half the signed-distance difference: unit slope in the solid and in air alike
+        phi = ndi.gaussian_filter((_signed(part == 2, voxel) - _signed(part == 1, voxel)) / 2, 1.5)
+        # Cut only where the parts are joined: the slab follows the interface between A's and
+        # B's solid (the fused or touching bridges) and runs out a little into air past each
+        # bridge's rim. Surfaces that are merely close (less than gap apart) stay untouched.
+        joined = _interface(part)
+        if not joined.any():
+            return None
+        reach = max(0.3, gap)
+        near = _edt(~joined) * voxel
+        air = _edt(~self.solid) * voxel
+        field = np.maximum(np.abs(phi) - gap / 2, np.maximum(near - (gap + reach), air - reach))
+        del phi, air, near
+        # clip to the zone, two voxels in from its walls
+        walls = [np.minimum(np.arange(n), n - 1 - np.arange(n)) for n in part.shape]
+        inset = np.minimum(
+            np.minimum(walls[0][:, None, None], walls[1][None, :, None]), walls[2][None, None, :]
+        )
+        field = np.maximum(field, (2 - inset) * voxel).astype(np.float32)
+        slab = mr.iso_surface(field, self.zone.lo, voxel)
+        return slab if slab.topology.numValidFaces() else None
+
+
+def label_zone(
     ref: Any,
     mesh: Mesh,
     normals: FloatArray,
@@ -199,9 +323,9 @@ def zone_slab(
     zone: Zone,
     voxel: float,
     gap: float,
-) -> tuple[Any | None, dict[str, Any]]:
-    """The cutting slab of one zone (a closed MeshLib mesh) or ``None`` when the zone holds no
-    solid of both parts."""
+) -> ZoneCut | None:
+    """Voxelize a zone and label its bone, or ``None`` when it holds no bone of both parts.
+    No part keeps a sliver thinner than ``gap`` between bone of the other."""
     from skimage.segmentation import watershed
 
     from . import mr
@@ -212,38 +336,51 @@ def zone_slab(
     solid = mr.signed_distance_grid(ref, zone.lo, shape, voxel) < 0
     inside = zone.contains(mesh.vertices)
     markers = _markers(mesh, normals, np.where(inside, labels, 0), solid, zone.lo, voxel)
-    info: dict[str, Any] = {"voxel": round(voxel, 4), "voxels": int(np.prod(shape))}
     if not ((markers == 1).any() and (markers == 2).any()):
-        return None, {**info, "skipped": "no solid of both parts in the zone"}
+        return None
     depth = ndi.gaussian_filter(_edt(solid), 1.0)
     depth[~solid] = 0
     markers = _basin_markers(depth, markers)
-    part = watershed(-depth, markers.astype(np.int32), mask=solid)
-    del depth
-    # half the signed-distance difference: unit slope in the solid and in air alike
-    phi = ndi.gaussian_filter((_signed(part == 2, voxel) - _signed(part == 1, voxel)) / 2, 1.5)
-    # Cut only where the parts are joined: the slab follows the interface between A's and B's
-    # solid (the fused or touching bridges) and runs out a little into air past each bridge's
-    # rim. Surfaces that are merely close (less than gap apart) are left untouched.
-    joined = _interface(part)
-    del part
-    if not joined.any():
-        return None, {**info, "skipped": "the parts do not touch in the zone"}
-    reach = max(0.3, gap)
-    near = _edt(~joined) * voxel
-    air = _edt(~solid) * voxel
-    field = np.maximum(np.abs(phi) - gap / 2, np.maximum(near - (gap + reach), air - reach))
-    del phi, air, near
-    # clip to the zone, two voxels in from its walls
-    walls = [np.minimum(np.arange(n), n - 1 - np.arange(n)) for n in shape]
-    inset = np.minimum(
-        np.minimum(walls[0][:, None, None], walls[1][None, :, None]), walls[2][None, None, :]
+    # Compact flooding: bone that no basin claims (two parts fused into one mass) goes to the
+    # nearest marker, with a preference for thin places, instead of to whichever front runs
+    # fastest along a ridge of depth (that grows fingers of one part into the other).
+    part = watershed(-depth, markers.astype(np.int32), mask=solid, compactness=COMPACTNESS).astype(
+        np.int8
     )
-    field = np.maximum(field, (2 - inset) * voxel).astype(np.float32)
-    slab = mr.iso_surface(field, zone.lo, voxel)
-    if slab.topology.numValidFaces() == 0:
-        return None, {**info, "skipped": "the parts do not touch in the zone"}
-    return slab, info
+    _drop_thin(part, gap / 2 / voxel + 0.5)
+    _join_strays(part)
+    return ZoneCut(zone, voxel, solid, part, {"voxel": round(voxel, 4), "voxels": int(solid.size)})
+
+
+@dataclass
+class Piece:
+    """A closed piece of a mesh (MeshLib) with its bounding box."""
+
+    mesh: Any
+    lo: FloatArray
+    hi: FloatArray
+
+
+def chips(mesh: Mesh, v: FloatArray, f: IndexArray, anchors: IndexArray) -> list[IntArray]:
+    """Faces of each shell of the cut mesh ``(v, f)`` that holds no anchor vertex of ``mesh``
+    (the seeds and every vertex of shells the cut did not touch)."""
+    cut = Mesh(v, f)
+    o2n = coordinate_map(mesh.vertices, v)
+    held = o2n[np.asarray(anchors, dtype=np.int64)]
+    n, shell = cut.shells()
+    anchored = np.zeros(n, dtype=bool)
+    anchored[np.unique(shell[cut.faces_touching(held[held >= 0])])] = True
+    return [np.flatnonzero(shell == s) for s in np.flatnonzero(~anchored)]
+
+
+def anchors(mesh: Mesh, seed_a: IndexArray, seed_b: IndexArray) -> IntArray:
+    """Seed vertices plus every vertex of the shells the seeds are not on."""
+    _, old_shell = mesh.shells()
+    seeds = np.concatenate([seed_a, seed_b]).astype(np.int64)
+    on = np.unique(old_shell[mesh.faces_touching(seeds)])
+    other = np.ones(mesh.n_vertices, dtype=bool)
+    other[np.unique(mesh.faces[np.isin(old_shell, on)])] = False
+    return np.concatenate([seeds, np.flatnonzero(other)])
 
 
 def coordinate_map(old: FloatArray, new: FloatArray) -> IntArray:
@@ -255,7 +392,49 @@ def coordinate_map(old: FloatArray, new: FloatArray) -> IntArray:
     return np.where(n[order][pos] == o, order[pos], -1).astype(np.int64)
 
 
-def separate(
+def restore_coordinates(old: FloatArray, new: FloatArray, tol: float) -> tuple[FloatArray, int]:
+    """``new`` with every vertex that lies within ``tol`` of an otherwise unmatched ``old``
+    vertex set to that vertex exactly, and the count restored.
+
+    Booleans may round untouched vertices by an ulp (they compute in shifted coordinates);
+    restored, those vertices keep their IDs and stay out of the cut's rework."""
+    o = np.asarray(old, dtype=np.float32).astype(np.float64)
+    out = np.asarray(new, dtype=np.float64).copy()
+    exact = coordinate_map(o, out)
+    free = np.flatnonzero(exact < 0)
+    taken = np.zeros(len(out), dtype=bool)
+    taken[exact[exact >= 0]] = True
+    cand = np.flatnonzero(~taken)
+    if not len(free) or not len(cand):
+        return out, 0
+    d, j = KDTree(o[free]).query(out[cand], distance_upper_bound=tol)
+    hit = np.isfinite(d)
+    cand, j = cand[hit], j[hit]
+    # one claimant per old vertex, or neither moves
+    unique, counts = np.unique(j, return_counts=True)
+    ok = np.isin(j, unique[counts == 1])
+    out[cand[ok]] = o[free[j[ok]]]
+    return out, int(ok.sum())
+
+
+def _restored(mesh: Mesh, result: Any) -> tuple[Any, int]:
+    from . import mr
+
+    v, f = mr.arrays(result)
+    tol = 1e-6 * float(np.linalg.norm(np.ptp(mesh.vertices, axis=0)))
+    v, n = restore_coordinates(mesh.vertices, v, tol)
+    return (mr.to_mr(Mesh(v, f)) if n else result), n
+
+
+@dataclass
+class Cut:
+    """The mesh with every slab subtracted (MeshLib, before decimation and rounding)."""
+
+    mesh: Any
+    info: dict[str, Any]
+
+
+def cut_apart(
     mesh: Mesh,
     side: np.ndarray,
     seed_a: IndexArray,
@@ -264,9 +443,13 @@ def separate(
     gap: float,
     voxel: float,
     margin: float,
-) -> tuple[Mesh, IntArray, dict[str, Any]]:
-    """Cut ``mesh`` apart at every zone. Returns ``(mesh, old_to_new, info)``; shells the cut
-    leaves holding neither seed nor any vertex of another original shell (chips) are removed."""
+) -> Cut:
+    """Subtract the slab of every zone from ``mesh`` (the expensive part, done once).
+
+    A zone whose A/B interface reaches its walls grows by ``margin`` on those sides and is
+    labelled again. A piece the slabs cut loose from both parts (a chip: bone labelled with
+    the part it is not joined to) is given to the other part and its zone re-cut, so no bone
+    is lost."""
     from . import mr
 
     labels = np.zeros(mesh.n_vertices, dtype=np.int64)
@@ -284,46 +467,122 @@ def separate(
 
     ref = mr.to_mr(mesh)
     normals = mesh.vertex_normals()
-    slabs, zinfo = [], []
+    zcs: list[ZoneCut] = []
+    grown = 0
     for z in found:
-        slab, info = zone_slab(ref, mesh, normals, labels, z, voxel, gap)
-        zinfo.append({"lo": np.round(z.lo, 3).tolist(), "hi": np.round(z.hi, 3).tolist(), **info})
-        if slab is not None:
-            slabs.append(slab)
-    cut_mr = mr.subtract(ref, slabs)
-    v, f = mr.arrays(cut_mr)
-    kept = coordinate_map(mesh.vertices, v)
-    original = np.zeros(len(v), dtype=bool)
-    original[kept[kept >= 0]] = True
-    mr.decimate_faces(cut_mr, np.flatnonzero(~original[f].all(axis=1)), voxel / 6)
-    v, f = mr.arrays(cut_mr)
+        zc: ZoneCut | None = None
+        for attempt in range(GROW_ROUNDS + 1):
+            zc = label_zone(ref, mesh, normals, labels, z, voxel, gap)
+            walls = zc.open_walls() if zc is not None else []
+            if zc is None or not walls or attempt == GROW_ROUNDS:
+                break
+            lo, hi = z.lo.copy(), z.hi.copy()
+            for axis, sign in walls:
+                if sign < 0:
+                    lo[axis] -= margin
+                else:
+                    hi[axis] += margin
+            z = Zone(lo, hi, z.contacts)
+            grown += 1
+        if zc is not None:
+            zcs.append(zc)
+    slabs = [zc.slab(gap) for zc in zcs]
+    result, restored = _restored(mesh, mr.subtract(ref, [s for s in slabs if s is not None]))
+    keep = anchors(mesh, seed_a, seed_b)
+    flipped = 0
+    for _ in range(CHIP_ROUNDS):
+        v, f = mr.arrays(result)
+        loose = chips(mesh, v, f, keep)
+        if not loose:
+            break
+        dirty = set()
+        for faces in loose:
+            piece_mesh, used = Mesh(v, f).submesh(faces)
+            p = v[used]
+            piece = Piece(mr.to_mr(piece_mesh), p.min(axis=0), p.max(axis=0))
+            for i, zc in enumerate(zcs):
+                if np.all(piece.lo <= zc.zone.hi) and np.all(zc.zone.lo <= piece.hi):
+                    n = zc.flip(piece)
+                    if n:
+                        flipped += 1
+                        dirty.add(i)
+        if not dirty:
+            break
+        for i in dirty:
+            slabs[i] = zcs[i].slab(gap)
+        result, restored = _restored(mesh, mr.subtract(ref, [s for s in slabs if s is not None]))
+    info = {
+        "zones": [
+            {
+                "lo": np.round(zc.zone.lo, 3).tolist(),
+                "hi": np.round(zc.zone.hi, 3).tolist(),
+                **zc.info,
+            }
+            for zc in zcs
+        ],
+        "contacts": int(sum(z.contacts for z in found)),
+        "gap": gap,
+        "zones_grown": grown,
+        "chips_rejoined": flipped,
+        "restored_vertices": restored,
+    }
+    return Cut(result, info)
+
+
+def finish(
+    mesh: Mesh,
+    cut: Cut,
+    seed_a: IndexArray,
+    seed_b: IndexArray,
+    max_error: float,
+    voxel: float,
+) -> tuple[Mesh, IntArray, dict[str, Any]]:
+    """Decimate the new cut surfaces within ``max_error`` (0: keep them as cut), round to
+    float32 and drop chips: shells holding neither seed nor vertices of other original
+    shells. Returns ``(mesh, old_to_new, info)``."""
+    from . import mr
+
+    work = mr.copy(cut.mesh)
+
+    def cut_faces() -> tuple[FloatArray, IntArray, IntArray]:
+        v, f = mr.arrays(work)
+        kept = coordinate_map(mesh.vertices, v)
+        original = np.zeros(len(v), dtype=bool)
+        original[kept[kept >= 0]] = True
+        return v, f, np.flatnonzero(~original[f].all(axis=1))
+
+    if max_error > 0:
+        mr.decimate_faces(work, cut_faces()[2], max_error)
+    # Rounding to float32 can fold a sliver where a slab met the surface: rework only the cut
+    # faces around each failure, more coarsely each round, until the cut surface is clean.
+    repaired = 0
+    for round_ in range(REPAIR_ROUNDS):
+        v, f, new = cut_faces()
+        bad = validate.bad_faces(Mesh(to_float32_grid(v), f), new)
+        if not len(bad):
+            break
+        repaired += len(bad)
+        region = np.intersect1d(mr.grow_faces(work, bad, 2 + 2 * round_), new)
+        mr.decimate_faces(work, region, voxel * 2 ** (round_ - 1))
+    v, f = mr.arrays(work)
     out = Mesh(to_float32_grid(v), f)
     o2n = coordinate_map(mesh.vertices, out.vertices)
 
-    # drop chips: shells without a seed vertex and without vertices of other original shells
-    _, old_shell = mesh.shells()
-    seeds_shell = np.unique(old_shell[mesh.faces_touching(np.concatenate([seed_a, seed_b]))])
-    other = np.ones(mesh.n_vertices, dtype=bool)
-    other[np.unique(mesh.faces[np.isin(old_shell, seeds_shell)])] = False
-    anchors = o2n[np.concatenate([seed_a, seed_b, np.flatnonzero(other)])]
-    n, shell = out.shells()
-    keep_shell = np.zeros(n, dtype=bool)
-    keep_shell[np.unique(shell[out.faces_touching(anchors[anchors >= 0])])] = True
-    chips = [
-        float(out.submesh(np.flatnonzero(shell == s))[0].volume())
-        for s in np.flatnonzero(~keep_shell)
-    ]
-    if chips:
-        out, used = out.submesh(np.flatnonzero(keep_shell[shell]))
+    loose = chips(mesh, out.vertices, out.faces, anchors(mesh, seed_a, seed_b))
+    volumes = [float(out.submesh(faces)[0].volume()) for faces in loose]
+    if loose:
+        drop = np.zeros(out.n_faces, dtype=bool)
+        drop[np.concatenate(loose)] = True
+        out, used = out.submesh(np.flatnonzero(~drop))
         out = Mesh(out.vertices, out.faces.astype(np.int64))
         remap = np.full(len(v), -1, dtype=np.int64)
         remap[used] = np.arange(len(used))
         o2n = np.where(o2n >= 0, remap[np.maximum(o2n, 0)], -1)
     info = {
-        "zones": zinfo,
-        "contacts": int(sum(z.contacts for z in found)),
-        "gap": gap,
-        "chips_removed": len(chips),
-        "chips_volume": round(float(sum(chips)), 4),
+        **cut.info,
+        "max_error": max_error,
+        "repaired_faces": repaired,
+        "chips_removed": len(loose),
+        "chips_volume": round(float(sum(volumes)), 4),
     }
     return out, o2n, info

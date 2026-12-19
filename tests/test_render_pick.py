@@ -205,3 +205,24 @@ def test_slice_and_pick_on_slice(cli, stl, tmp_path: Path) -> None:
     assert code == 0 and out["loops"] >= 1
     code, out = cli("slice", "--axis", "z", "--through", "0", "0", "50")
     assert code == 2
+
+
+def test_slice_fill_is_exact_for_loops_far_outside_the_image() -> None:
+    from meshctl.core import render as rnd
+
+    def square(c: float, r: float, n: int) -> tuple[np.ndarray, np.ndarray]:
+        t = np.linspace(0, 1, n, endpoint=False)
+        side = np.concatenate([t, np.ones(n), 1 - t, np.zeros(n)]) * 2 * r - r + c
+        other = np.concatenate([np.zeros(n), t, np.ones(n), 1 - t]) * 2 * r - r + c
+        pts = np.stack([side, other], axis=1)
+        return pts, np.roll(pts, -1, axis=0)
+
+    # an outer outline thousands of pixels outside the image around a 20-pixel hole in it
+    a0, a1 = square(50.0, 6000.0, 400)
+    b0, b1 = square(50.0, 10.0, 7)
+    p0, p1 = np.vstack([a0, b0]), np.vstack([a1, b1])
+    x = np.stack([p0[:, 0], p1[:, 0]], axis=1)
+    y = np.stack([p0[:, 1], p1[:, 1]], axis=1)
+    mask = rnd.even_odd_mask(x, y, 100, 100)
+    assert not mask[50, 50] and mask[5, 5] and mask[95, 50]
+    assert mask.sum() == 100 * 100 - 20 * 20

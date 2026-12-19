@@ -221,6 +221,19 @@ def decimate_faces(m: mm.Mesh, faces: IndexArray, max_error: float) -> None:
     mm.decimateMesh(m, s)
 
 
+def grow_faces(m: mm.Mesh, faces: IndexArray, rings: int) -> IntArray:
+    """``faces`` of ``m`` plus ``rings`` rings of neighbouring faces."""
+    n = int(m.topology.faceSize())
+    bits = face_bits(faces, n)
+    mm.expand(m.topology, bits, int(rings))
+    return np.flatnonzero(mask(bits, n))
+
+
+def copy(m: mm.Mesh) -> mm.Mesh:
+    """Independent copy of a MeshLib mesh."""
+    return mm.Mesh(m)
+
+
 def arrays(m: mm.Mesh) -> tuple[FloatArray, IntArray]:
     """Vertices (float64) and faces of a packed MeshLib mesh."""
     verts = np.asarray(mn.getNumpyVerts(m), dtype=np.float64)

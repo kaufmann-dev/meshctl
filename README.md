@@ -73,7 +73,7 @@ Add `--json` to any command for compact JSON on stdout (`{"ok": true, ...}` or
 | `pick <meta.json> U V [U V ...]`                        | Pixels of a render or slice back to 3D point, face, vertex and normal                                                         |
 | `render-ids <selection>`                                | Labelled vertex IDs for a small selection (default cap 200; `--clip R` too)                                                   |
 | `slice --axis x\|y\|z` or `--normal NX NY NZ`           | 2D cross-section through `--through X Y Z` or `--selection`                                                                   |
-| `select <name>`, `selections`                           | `--sphere`, `--box`, `--shell`, `--ids`, `--all`, `--rerun`; `--mode`, `--expand-rings`                                       |
+| `select <name>`, `selections`                           | `--sphere`, `--box`, `--shell`, `--ids`, `--all`, `--rerun`; `--mode`, `--expand-rings`, `--facing`                           |
 | `regions`                                               | Named regions: selections called `region.NAME`                                                                                |
 | `query <name>`                                          | `(id, x, y, z, nx, ny, nz)` table, `--with-edges`, default cap 300 (`--limit`)                                                |
 | `move`, `split-edge`, `collapse-edge`, `flip-edge`      | JSON batches via `--file` or `--stdin`; `--full-check` validates the whole mesh                                               |

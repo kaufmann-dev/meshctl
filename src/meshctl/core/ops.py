@@ -379,15 +379,20 @@ def separate(
             in_zone |= z.contains(mesh.vertices)
         target = np.flatnonzero(in_zone)
 
-        def recipe(vox: float) -> Recipe:
+        cache: list[contacts.Cut] = []
+
+        def recipe(max_error: float) -> Recipe:
             def run(p: Mesh) -> Candidate:
-                out, o2n, info = contacts.separate(p, side, a, b, found, gap, vox, margin)
+                if not cache:  # voxelizing and cutting is the slow part: once per call
+                    cache.append(contacts.cut_apart(p, side, a, b, found, gap, step, margin))
+                out, o2n, info = contacts.finish(p, cache[0], a, b, max_error, step)
                 return Candidate(out, o2n, target, info)
 
             return run
 
         return Plan(
-            [recipe(step), recipe(step * 0.75)],
+            # coarsen the marching-cubes cut faces; if that folds a face, keep them as cut
+            [recipe(step / 6), recipe(0.0), recipe(step / 3)],
             lambda g, s: s == 1,
             "one more shell",
             reason="still_connected",

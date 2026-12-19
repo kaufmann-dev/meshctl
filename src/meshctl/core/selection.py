@@ -24,6 +24,7 @@ class SelectOp(BaseModel):
     kind: Literal["sphere", "box", "shell", "ids", "all", "expand", "found"]
     params: list[float] = Field(default_factory=list)
     expand_rings: int = 0
+    facing: list[float] | None = None  # X Y Z DEG: keep vertices whose normal is this close
 
 
 class Selection(BaseModel):
@@ -79,6 +80,11 @@ def evaluate_op(mesh: Mesh, op: SelectOp, current: IntArray) -> IntArray:
         region = np.arange(mesh.n_vertices)
     else:  # expand: grow the current selection in place
         return mesh.ring_expand(current, op.expand_rings)
+    if op.facing is not None and len(region):
+        d = np.array(op.facing[:3], dtype=np.float64)
+        d /= np.linalg.norm(d)
+        cos = mesh.vertex_normals()[region] @ d
+        region = region[cos >= np.cos(np.radians(op.facing[3]))]
     if op.expand_rings and len(region):
         region = mesh.ring_expand(region, op.expand_rings)
     if op.mode == "replace":

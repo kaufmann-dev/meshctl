@@ -561,6 +561,15 @@ def validate_full(mesh: Mesh, limit: int = DEFAULT_LIMIT) -> ValidationReport:
     return report
 
 
+def bad_faces(mesh: Mesh, face_ids: IntArray, limit: int = 100_000) -> IntArray:
+    """Faces among (or paired with) ``face_ids`` that are degenerate or self-intersecting:
+    what an operator must rework before its result can pass the gate."""
+    report = ValidationReport(scope="local")
+    report.issues += _check_degenerate(mesh, face_ids, limit)
+    report.issues += _check_self_intersections(mesh, face_ids, limit)
+    return np.array(sorted(report.faces()), dtype=np.int64)
+
+
 def validate_local(
     mesh: Mesh,
     affected_faces: IntArray,

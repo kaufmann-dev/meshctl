@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageDraw
 
 from . import analyze as an
 from . import diff as diff_mod
@@ -325,8 +325,12 @@ def select(
     rerun: bool = False,
     mode: sel_mod.Mode = "replace",
     expand_rings: int = 0,
+    facing: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
-    """Create or update a named selection on the head revision."""
+    """Create or update a named selection on the head revision.
+
+    ``facing`` (X Y Z DEG) keeps only the vertices of this step whose normal lies within DEG
+    degrees of the direction, e.g. the floor of a slit (normals up) without its roof."""
     sel_mod.check_name(name)
     sources = [
         sphere is not None,
@@ -340,6 +344,11 @@ def select(
         raise UsageError("give only one of --sphere, --box, --shell, --ids, --all, --rerun")
     if expand_rings < 0:
         raise UsageError("--expand-rings must be >= 0")
+    if facing is not None:
+        if not np.any(facing[:3]) or not 0 < facing[3] <= 180:
+            raise UsageError("--facing needs a nonzero direction and 0 < DEG <= 180")
+        if rerun or not (sphere or box or shell or ids is not None or all_vertices):
+            raise UsageError("--facing filters a --sphere, --box, --shell, --ids or --all step")
     mesh = ws.load()
     warnings: list[str] = []
     if rerun:
@@ -355,22 +364,43 @@ def select(
             if sphere[3] <= 0:
                 raise UsageError("sphere radius must be positive")
             op = sel_mod.SelectOp(
-                mode=mode, kind="sphere", params=list(sphere), expand_rings=expand_rings
+                mode=mode,
+                kind="sphere",
+                params=list(sphere),
+                expand_rings=expand_rings,
+                facing=list(facing) if facing else None,
             )
         elif box is not None:
             op = sel_mod.SelectOp(
-                mode=mode, kind="box", params=list(box), expand_rings=expand_rings
+                mode=mode,
+                kind="box",
+                params=list(box),
+                expand_rings=expand_rings,
+                facing=list(facing) if facing else None,
             )
         elif shell is not None:
             op = sel_mod.SelectOp(
-                mode=mode, kind="shell", params=list(shell), expand_rings=expand_rings
+                mode=mode,
+                kind="shell",
+                params=list(shell),
+                expand_rings=expand_rings,
+                facing=list(facing) if facing else None,
             )
         elif ids is not None:
             op = sel_mod.SelectOp(
-                mode=mode, kind="ids", params=[float(i) for i in ids], expand_rings=expand_rings
+                mode=mode,
+                kind="ids",
+                params=[float(i) for i in ids],
+                expand_rings=expand_rings,
+                facing=list(facing) if facing else None,
             )
         elif all_vertices:
-            op = sel_mod.SelectOp(mode=mode, kind="all", expand_rings=expand_rings)
+            op = sel_mod.SelectOp(
+                mode=mode,
+                kind="all",
+                expand_rings=expand_rings,
+                facing=list(facing) if facing else None,
+            )
         elif expand_rings > 0:
             op = sel_mod.SelectOp(mode="replace", kind="expand", expand_rings=expand_rings)
         else:
@@ -967,7 +997,7 @@ def slice_(
     units = ws.config().units
     n, ua, va, frame = _slice_frame(axis, normal)
     origin, _, _, _ = _focus(ws, mesh, r, selection, through)
-    segs, fids, keys = rnd.plane_section(mesh, origin, n)
+    segs, _, keys = rnd.plane_section(mesh, origin, n)
     if len(segs) == 0:
         raise UsageError("the plane does not intersect the mesh")
     pu, pv = segs @ ua, segs @ va  # (k, 2) each
@@ -989,15 +1019,9 @@ def slice_(
     def to_px(uu: Any, vv: Any) -> tuple[Any, Any]:
         return left + (uu - umin) * scale, top + (vmax - vv) * scale
 
-    loops = rnd.chain_loops(keys)
     img = Image.new("RGB", (size, size), rnd.BG)
-    fill = Image.new("1", (size, size), 0)
-    for loop in loops:
-        poly = [to_px(pu[s, k], pv[s, k]) for s, k in loop]
-        if len(poly) >= 3:
-            layer = Image.new("1", (size, size), 0)
-            ImageDraw.Draw(layer).polygon(poly, fill=1)
-            fill = ImageChops.logical_xor(fill, layer)
+    px, py = to_px(pu, pv)
+    fill = Image.fromarray(rnd.even_odd_mask(px, py, size, size))
     material = tuple(int(c * 255 * 0.8) for c in rnd.CLAY)
     img.paste(Image.new("RGB", (size, size), material), mask=fill)
     draw = ImageDraw.Draw(img)
@@ -1032,6 +1056,12 @@ def slice_(
         font=f,
         fill=rnd.TEXT,
     )
+    # legend: the fill colour is the solid, the background is outside
+    lx, ly = left, top + draw_h + 22
+    draw.rectangle((lx, ly, lx + 10, ly + 10), fill=material, outline=rnd.TEXT)
+    draw.text((lx + 14, ly - 1), "solid", font=f, fill=rnd.TEXT)
+    draw.rectangle((lx + 56, ly, lx + 66, ly + 10), fill=rnd.BG, outline=rnd.TEXT)
+    draw.text((lx + 70, ly - 1), "outside", font=f, fill=rnd.TEXT)
     path = _output_path(ws, output, f"slice-r{r}")
     seg_len = np.linalg.norm(segs[:, 1] - segs[:, 0], axis=1)
     meta_path = rnd.save_with_sidecar(
@@ -1062,7 +1092,7 @@ def slice_(
         "revision": r,
         "plane": {"origin": vec32(origin), "normal": n.tolist(), "frame": frame},
         "segments": int(len(segs)),
-        "loops": len(loops),
+        "loops": len(rnd.chain_loops(keys)),
         "contour_length": float(seg_len.sum()),
         "bounds_uv": {
             "u": [float(pu.min()), float(pu.max())],
