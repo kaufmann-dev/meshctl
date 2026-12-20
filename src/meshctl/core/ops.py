@@ -253,11 +253,25 @@ def _fill(
     return run
 
 
+def _girth_ladder(mesh: Mesh, band: IndexArray) -> list[Recipe]:
+    """Recipes cutting each band only in a strip at its girth (narrowest loop), so the
+    patches add or remove the least material; none if a band has no such strip."""
+    out = []
+    for rings in GIRTH_RINGS:
+        strips = [an.girth_strip(mesh, b, rings) for b in an.face_clusters(mesh.faces, band)]
+        if all(s is not None for s in strips):
+            out.append(_fill(np.concatenate([s for s in strips if s is not None])))
+    return out
+
+
 def _fill_ladder(band: IndexArray, mesh: Mesh) -> list[Recipe]:
-    """Smooth patches over a slightly wider cut first, then gentler and wider variants."""
+    """Patches over exactly the band first (least material changed), then flatter patches,
+    then wider cuts whose surroundings are smoothed into the patch (these reshape the
+    surface around, so they come last)."""
     return [
-        _fill(_grown(mesh, band, 1), smooth_rings=2),
+        _fill(band),
         _fill(band, curvature=False),
+        _fill(_grown(mesh, band, 1), smooth_rings=2),
         _fill(_grown(mesh, band, 2), smooth_rings=2),
         _fill(band, triangulate_only=True),
     ]
@@ -333,7 +347,7 @@ def close_handle(
 
             expected = f"genus -{k}, shells unchanged"
         return Plan(
-            _fill_ladder(band, mesh),
+            _girth_ladder(mesh, band) + _fill_ladder(band, mesh),
             allowed,
             expected,
             hint="a band that cuts its shell in two needs --allow-split (or use `separate`)",
@@ -462,6 +476,7 @@ def coarsen(
 
 
 CUT_SELECTION = "separate.cut"
+GIRTH_RINGS = (2, 3)  # widths of the strip close-handle cuts at a band's girth first
 TIDY_PASSES = 3
 TIDY_RINGS = 2  # a needle is reshaped with its neighbours: the region's border stays put
 

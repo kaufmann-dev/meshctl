@@ -121,7 +121,7 @@ Operators run a whole repair as one revision: `--selection NAME` names the regio
 | Command                                      | Does                                                                                                                        | Expects            |
 | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------ |
 | `fill-pocket -s S [--grow 1]`                | Replaces a disc of surface by a smooth patch across its rim (closes slits, crevices)                                        | no topology change |
-| `close-handle -s S [--allow-split]`          | Cuts each handle band out and patches both openings                                                                         | genus −1 per band  |
+| `close-handle -s S [--allow-split]`          | Cuts each handle band at its narrowest and patches both openings, changing as little material as it can                     | genus −1 per band  |
 | `separate --seed-a A --seed-b B [--gap 0.2]` | Cuts every contact between two parts through the solid, also fused ones, leaving gap                                        | one more shell     |
 | `coarsen -s S --max-error E`                 | Decimates within E of the surface; border fixed                                                                             | no topology change |
 | `tidy -s S --max-error E`                    | Rids S and 2 rings around it of needles (collapse, Delaunay flips) within E; commits only if the worst angle there improves | no topology change |

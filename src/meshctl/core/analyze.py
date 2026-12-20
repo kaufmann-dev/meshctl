@@ -126,6 +126,27 @@ def patch_topology(tri: IndexArray) -> dict[str, Any]:
     return {"euler": int(chi), "loops": len(loops), "components": comps, "_loops": loops}
 
 
+def girth_strip(mesh: Mesh, band: IndexArray, rings: int) -> IndexArray | None:
+    """The faces of a handle band within ``rings`` rings of its shortest boundary loop (the
+    girth), or None if that strip is not an annulus. Cutting the strip closes the handle as
+    the band does, but at its narrowest, so the patches add or remove the least material."""
+    band = np.asarray(band, dtype=np.int64)
+    loops = boundary_loops(mesh.faces[band])
+    if len(loops) != 2:
+        return None
+    girth = min(loops, key=lambda lp: loop_length(mesh.vertices, lp))
+    near = np.zeros(mesh.n_vertices, dtype=bool)
+    near[girth] = True
+    strip = np.zeros(len(band), dtype=bool)
+    for _ in range(rings):
+        strip |= near[mesh.faces[band]].any(axis=1)
+        near[mesh.faces[band[strip]].ravel()] = True
+    t = patch_topology(mesh.faces[band[strip]])
+    if strip.all() or t["euler"] != 0 or t["loops"] != 2 or t["components"] != 1:
+        return None
+    return band[strip]
+
+
 def fill_islands(mesh: Mesh, face_ids: IndexArray) -> IndexArray:
     """Add every region the patch encloses (holes in it that do not lead away from it)."""
     face_ids = np.asarray(face_ids, dtype=np.int64)

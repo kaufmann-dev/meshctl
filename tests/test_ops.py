@@ -48,6 +48,8 @@ def test_close_handle_on_torus_and_drilled_plate(cli, stl) -> None:
     assert code == 0, out
     assert out["genus_delta"] == -1 and out["holes_filled"] == 2
     assert cli("info")[1]["genus"] == 0 and cli("validate")[0] == 0
+    # the tube is cut by one band of faces (about pi * 3^2 * 1.3 = 37), not reshaped around it
+    assert -60 < out["volume_delta"] < 0, out
 
     cli("init", stl(drilled_plate(), "plate"), "--force")
     assert cli("info")[1]["genus"] == 1
