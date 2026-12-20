@@ -142,6 +142,9 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
   reports `volume_delta`: a negative one from `close-handle` means the handle was a bridge
   of material across air that was cut away, not a tunnel filled (`undo` if that material is
   real). After `separate`, scope this to the cut: `--within separate.cut`.
+- **Remove a thin wall with a hole in it** (a lip between two openings): `find thin --sphere
+  <it>` → `close-handle -s find.thin.N` deletes the wall and patches where it met the
+  surface (genus −1, `volume_delta` < 0); then clean the edge with the burr recipe.
 - **Needle triangles**: `find slivers --angle 1` → `tidy -s find.slivers.1 --max-error 0.01`,
   find again (IDs change); on `no_change` (a cap on a sharp crease) go on with the next item,
   then sweep the rest once more with a looser `--max-error` (still below the scan's resolution).
