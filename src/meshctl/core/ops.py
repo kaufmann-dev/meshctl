@@ -254,12 +254,39 @@ def _fill(
     return run
 
 
+def _plugged(recipe: Recipe, minimum: float) -> Recipe:
+    """``recipe``, refused when it fills and its patches leave a plug thinner than
+    ``minimum``: two caps of a narrow cut lie almost on each other and make a membrane, not
+    a closure. (A closure that cuts material away caps the bone that was there.)"""
+
+    def run(p: Mesh) -> Candidate:
+        from . import mr
+
+        cand = recipe(p)
+        out = cand.mesh
+        if out.volume() <= p.volume():
+            return cand
+        born = np.ones(out.n_vertices, dtype=bool)
+        if cand.old_to_new is not None:
+            o2n = cand.old_to_new
+            born[o2n[o2n >= 0]] = False
+        new = np.flatnonzero(born)
+        if len(new):
+            n = out.vertex_normals()[new]
+            depth = mr.first_hits(out, out.vertices[new] - 1e-4 * n, -n)
+            if float(depth.min()) < minimum:
+                raise ValueError(f"plug {float(depth.min()):.3g} thick, under {minimum:.3g}")
+        return cand
+
+    return run
+
+
 def _girth_ladder(mesh: Mesh, band: IndexArray) -> list[Recipe]:
     """Recipes cutting each band only in a strip at its girth (narrowest loop), so the
     patches add or remove the least material; none if a band has no such strip."""
     out = []
-    for rings in GIRTH_RINGS:
-        strips = [an.girth_strip(mesh, b, rings) for b in an.face_clusters(mesh.faces, band)]
+    for share in GIRTH_SHARES:
+        strips = [an.girth_strip(mesh, b, share) for b in an.face_clusters(mesh.faces, band)]
         if all(s is not None for s in strips):
             out.append(_fill(np.concatenate([s for s in strips if s is not None])))
     return out
@@ -347,8 +374,21 @@ def close_handle(
                 return g == -k and s == 0
 
             expected = f"genus -{k}, shells unchanged"
+        girth = min(
+            min(an.loop_length(mesh.vertices, lp) for lp in an.boundary_loops(mesh.faces[b]))
+            for b in an.face_clusters(mesh.faces, band)
+        )
+        from . import mr
+
+        # a plug need not be thicker than the wall the handle runs through (a hole in a thin
+        # plate closes to the plate's thickness), but not much thinner either
+        verts = np.unique(mesh.faces[band])
+        n = mesh.vertex_normals()[verts]
+        wall = float(np.median(mr.first_hits(mesh, mesh.vertices[verts] - 1e-4 * n, -n)))
+        minimum = min(PLUG_SHARE * girth, 0.5 * wall)
+        ladder = _girth_ladder(mesh, band) + _fill_ladder(band, mesh)
         return Plan(
-            _girth_ladder(mesh, band) + _fill_ladder(band, mesh),
+            [_plugged(r, minimum) for r in ladder],
             allowed,
             expected,
             hint="a band that cuts its shell in two needs --allow-split (or use `separate`)",
@@ -482,7 +522,8 @@ def coarsen(
 
 CUT_SELECTION = "separate.cut"
 RIM_SELECTION = "separate.rim"
-GIRTH_RINGS = (2, 3)  # widths of the strip close-handle cuts at a band's girth first
+PLUG_SHARE = 0.125 / np.pi  # thinnest plug a closure may leave, x girth (1/8 diameter)
+GIRTH_SHARES = (1 / np.pi, 0.5 / np.pi)  # strip widths (x girth) close-handle cuts first
 TIDY_PASSES = 3
 SMOOTH_ROUNDS = 4  # relax passes, each keeping the vertices around new folds put
 SMOOTH_FREEZE_RINGS = 2

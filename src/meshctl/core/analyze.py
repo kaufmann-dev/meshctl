@@ -13,6 +13,7 @@ import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import KDTree
 
 from .mesh import FloatArray, IndexArray, IntArray, Mesh
 
@@ -126,25 +127,28 @@ def patch_topology(tri: IndexArray) -> dict[str, Any]:
     return {"euler": int(chi), "loops": len(loops), "components": comps, "_loops": loops}
 
 
-def girth_strip(mesh: Mesh, band: IndexArray, rings: int) -> IndexArray | None:
-    """The faces of a handle band within ``rings`` rings of its shortest boundary loop (the
-    girth), or None if that strip is not an annulus. Cutting the strip closes the handle as
-    the band does, but at its narrowest, so the patches add or remove the least material."""
+def girth_strip(mesh: Mesh, band: IndexArray, share: float) -> IndexArray | None:
+    """The surface within ``share`` times the girth of a handle band's shortest boundary loop
+    (the girth), on both sides of it and past the band if the band is narrower, or None if
+    that is not a single annulus around the handle. Cutting it closes the handle at its
+    narrowest, with a plug about ``share`` * girth thick: at 1/pi as thick as it is wide."""
     band = np.asarray(band, dtype=np.int64)
     loops = boundary_loops(mesh.faces[band])
     if len(loops) != 2:
         return None
     girth = min(loops, key=lambda lp: loop_length(mesh.vertices, lp))
-    near = np.zeros(mesh.n_vertices, dtype=bool)
-    near[girth] = True
-    strip = np.zeros(len(band), dtype=bool)
-    for _ in range(rings):
-        strip |= near[mesh.faces[band]].any(axis=1)
-        near[mesh.faces[band[strip]].ravel()] = True
-    t = patch_topology(mesh.faces[band[strip]])
-    if strip.all() or t["euler"] != 0 or t["loops"] != 2 or t["components"] != 1:
+    width = share * loop_length(mesh.vertices, girth)
+    near = KDTree(mesh.vertices[girth]).query(mesh.vertices, distance_upper_bound=width)[0]
+    inside = np.flatnonzero((near[mesh.faces] <= width).all(axis=1))
+    on_loop = np.zeros(mesh.n_vertices, dtype=bool)
+    on_loop[girth] = True
+    strips = [c for c in face_clusters(mesh.faces, inside) if on_loop[mesh.faces[c]].any()]
+    if len(strips) != 1:
         return None
-    return band[strip]
+    t = patch_topology(mesh.faces[strips[0]])
+    if t["euler"] != 0 or t["loops"] != 2:
+        return None
+    return strips[0]
 
 
 def fill_islands(mesh: Mesh, face_ids: IndexArray) -> IndexArray:
