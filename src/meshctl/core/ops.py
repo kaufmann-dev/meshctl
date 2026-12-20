@@ -378,14 +378,7 @@ def close_handle(
             min(an.loop_length(mesh.vertices, lp) for lp in an.boundary_loops(mesh.faces[b]))
             for b in an.face_clusters(mesh.faces, band)
         )
-        from . import mr
-
-        # a plug need not be thicker than the wall the handle runs through (a hole in a thin
-        # plate closes to the plate's thickness), but not much thinner either
-        verts = np.unique(mesh.faces[band])
-        n = mesh.vertex_normals()[verts]
-        wall = float(np.median(mr.first_hits(mesh, mesh.vertices[verts] - 1e-4 * n, -n)))
-        minimum = min(PLUG_SHARE * girth, 0.5 * wall)
+        minimum = PLUG_SHARE * girth
         ladder = _girth_ladder(mesh, band) + _fill_ladder(band, mesh)
         return Plan(
             [_plugged(r, minimum) for r in ladder],
