@@ -118,15 +118,15 @@ Operators run a whole repair as one revision: `--selection NAME` names the regio
 `find.KIND.N` item). Each tries gentle recipes first and wider ones if the gate rejects them
 (`attempts` in the result), then checks the expected topology change and the lock.
 
-| Command                                      | Does                                                                                                                        | Expects            |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| `fill-pocket -s S [--grow 1]`                | Replaces a disc of surface by a smooth patch across its rim (closes slits, crevices)                                        | no topology change |
-| `close-handle -s S [--allow-split]`          | Cuts each handle band at its narrowest and patches both openings, changing as little material as it can                     | genus −1 per band  |
-| `separate --seed-a A --seed-b B [--gap 0.2]` | Cuts every contact between two parts through the solid, also fused ones, leaving gap                                        | one more shell     |
-| `coarsen -s S --max-error E`                 | Decimates within E of the surface; border fixed                                                                             | no topology change |
-| `tidy -s S --max-error E`                    | Rids S and 2 rings around it of needles (collapse, Delaunay flips) within E; commits only if the worst angle there improves | no topology change |
-| `remesh -s S --edge L [--max-deviation D]`   | Rebuilds triangles at edge length L on the same surface                                                                     | no topology change |
-| `smooth -s S [--iterations 5] [--force 0.3]` | Volume-preserving relaxation of the interior; border fixed; IDs kept                                                        | no topology change |
+| Command                                      | Does                                                                                                                          | Expects            |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| `fill-pocket -s S [--grow 1]`                | Replaces a disc of surface by a smooth patch across its rim (closes slits, crevices)                                          | no topology change |
+| `close-handle -s S [--allow-split]`          | Cuts each handle band at its narrowest and patches both openings, changing as little material as it can                       | genus −1 per band  |
+| `separate --seed-a A --seed-b B [--gap 0.2]` | Cuts every contact between two parts through the solid, also fused ones, leaving gap                                          | one more shell     |
+| `coarsen -s S --max-error E`                 | Decimates within E of the surface; border fixed                                                                               | no topology change |
+| `tidy -s S --max-error E`                    | Rids S and 2 rings around it of needles (collapse, Delaunay flips) within E; commits only if the worst angle there improves   | no topology change |
+| `remesh -s S --edge L [--max-deviation D]`   | Rebuilds triangles at edge length L on the same surface                                                                       | no topology change |
+| `smooth -s S [--iterations 5] [--force 0.3]` | Volume-preserving relaxation of the interior; border fixed; IDs kept; vertices around faces it would fold stay put (`frozen`) | no topology change |
 
 Patches may relax one or two rings of the surrounding surface where they meet it. Check every
 result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
@@ -173,7 +173,9 @@ result with `meshctl render --mode diff --against REV --target X Y Z --clip R`.
   `loose_pieces`: a seed covers bone of the other part at each listed `bbox` (trim it). It is
   slow (about 12 min on a 1.7M-face skull): run it once,
   then check the cut with `slice` through each contact. The new cut surface is saved as the
-  selection `separate.cut` for the clean-up below (micro-tunnels, burrs).
+  selection `separate.cut` for the clean-up below (micro-tunnels, burrs), and the edges where
+  it meets the old surface as `separate.rim`. To round those edges slightly: `select
+  separate.rim --expand-rings 1` → `smooth -s separate.rim --iterations 3 --max-deviation 0.1`.
 - **Debris**: `find shells` → the `next` command (`delete-shell`). `gap` is the distance to
   the nearest other shell: a fragment floating a few mm away is debris, a part touching
   another (gap ≈ 0) is not. `select NAME --shell X Y Z` selects a whole shell.

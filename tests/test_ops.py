@@ -90,10 +90,12 @@ def test_separate_splits_parts_fused_over_an_area(cli, stl, tmp_path) -> None:
     assert out["shells_delta"] == 1 and out["chips_removed"] == 0
     assert cli("validate")[0] == 0
     # the cut is saved for the clean-up: only the disc around x = 4 (radius 3)
-    assert out["selection"] == "separate.cut"
+    assert out["selections"] == ["separate.cut", "separate.rim"]
     ws = Workspace.open(tmp_path / ".meshwork")
     pts = ws.load().vertices[sel_mod.resolve(ws, "separate.cut").ids]
     assert len(pts) and 3 < pts[:, 0].min() and pts[:, 0].max() < 5 and np.ptp(pts[:, 1]) < 7.5
+    rim = ws.load().vertices[sel_mod.resolve(ws, "separate.rim").ids]
+    assert 0 < len(rim) < len(pts)
     code, shells = cli("find", "shells")
     assert [i["debris"] for i in shells["items"]] == [False, False]
     # the parts met at x = 4 (the plane of the fused disc); now 0.3 apart

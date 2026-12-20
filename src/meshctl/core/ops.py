@@ -17,6 +17,7 @@ import numpy as np
 
 from . import analyze as an
 from . import selection as sel_mod
+from . import validate
 from .edits import EditOutcome, gate, inferred_validation
 from .errors import EditRejectedError, UsageError
 from .lock import check_lock, max_surface_deviation
@@ -436,10 +437,14 @@ def separate(
     from . import contacts
 
     child, parent = ws.load(result["revision"]), ws.load(result["parent"])
-    new = np.flatnonzero(contacts.coordinate_map(child.vertices, parent.vertices) < 0)
-    cut = child.ring_expand(new, 1)
+    new = contacts.coordinate_map(child.vertices, parent.vertices) < 0
+    cut = child.ring_expand(np.flatnonzero(new), 1)
     sel_mod.save(ws, CUT_SELECTION, child, cut, [sel_mod.SelectOp(kind="found")])
-    result["selection"] = CUT_SELECTION
+    # the edges where the cut meets the old surface (to round them: `smooth -s separate.rim`)
+    k = new[child.faces].sum(axis=1)
+    rim = np.unique(child.faces[(k > 0) & (k < 3)])
+    sel_mod.save(ws, RIM_SELECTION, child, rim, [sel_mod.SelectOp(kind="found")])
+    result["selections"] = [CUT_SELECTION, RIM_SELECTION]
     return result
 
 
@@ -476,8 +481,11 @@ def coarsen(
 
 
 CUT_SELECTION = "separate.cut"
+RIM_SELECTION = "separate.rim"
 GIRTH_RINGS = (2, 3)  # widths of the strip close-handle cuts at a band's girth first
 TIDY_PASSES = 3
+SMOOTH_ROUNDS = 4  # relax passes, each keeping the vertices around new folds put
+SMOOTH_FREEZE_RINGS = 2
 TIDY_RINGS = 2  # a needle is reshaped with its neighbours: the region's border stays put
 
 
@@ -581,12 +589,21 @@ def smooth(
             raise UsageError(f"selection {selection!r} has no interior vertices to smooth")
 
         def run(p: Mesh) -> Candidate:
-            return Candidate(
-                mr.relax(p, interior, iterations, force),
-                None,
-                interior,
-                {"smoothed": len(interior)},
-            )
+            # where relaxing folds a face (against a nearby wall), keep the vertices around it
+            # put and relax the rest again
+            free = interior
+            out = mr.relax(p, free, iterations, force)
+            for _ in range(SMOOTH_ROUNDS):
+                bad = validate.bad_faces(out, out.faces_touching(free))
+                if not len(bad):
+                    break
+                stuck = p.ring_expand(np.unique(p.faces[bad]), SMOOTH_FREEZE_RINGS)
+                free = np.setdiff1d(free, stuck)
+                if not len(free):
+                    break
+                out = mr.relax(p, free, iterations, force)
+            info = {"smoothed": len(free), "frozen": len(interior) - len(free)}
+            return Candidate(out, None, interior, info)
 
         return Plan([run], _same, "no change")
 
